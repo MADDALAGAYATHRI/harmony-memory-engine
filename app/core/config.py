@@ -16,12 +16,21 @@ class Settings(BaseSettings):
 
     # LLM used for memory extraction.
     llm_provider: str = "gemini"
-    llm_model: str = "gemini-flash-latest"
+    llm_model: str = "gemini-2.5-flash"
+    # Comma-separated; tried in order when the model above is overloaded.
+    llm_fallback_models: str = ""
+    llm_timeout_seconds: float = 30.0
     # Read from GEMINI_API_KEY, or HARMONY_LLM_API_KEY as a fallback.
     llm_api_key: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("GEMINI_API_KEY", "HARMONY_LLM_API_KEY"),
     )
+
+    @property
+    def llm_models(self) -> list[str]:
+        """Primary model first, then the fallbacks, without blanks or repeats."""
+        names = [self.llm_model, *self.llm_fallback_models.split(",")]
+        return list(dict.fromkeys(n.strip() for n in names if n.strip()))
 
 
 @lru_cache

@@ -50,7 +50,9 @@ class MemoryUpdate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=True)
 
     content: str | None = Field(default=None, min_length=1, max_length=500)
+    category: Category | None = None
     topics: list[Topic] | None = None
+    sensitive: Sensitivity | None = None
     expires_at: AwareDatetime | None = None
     consent_quote: str | None = None
 
@@ -58,6 +60,13 @@ class MemoryUpdate(BaseModel):
     @classmethod
     def _dedupe_topics(cls, topics: list[Topic] | None) -> list[Topic] | None:
         return _dedupe(topics) if topics is not None else None
+
+    @field_validator("sensitive")
+    @classmethod
+    def _never_stored(cls, value: Sensitivity | None) -> Sensitivity | None:
+        if value in NEVER_STORED:
+            raise ValueError(f"{value} data is never stored")
+        return value
 
 
 class MemoryOut(BaseModel):

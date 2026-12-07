@@ -30,6 +30,9 @@ class ConversationRepository:
             id=conversation_id or uuid4().hex,
             user_id=user_id,
             started_at=started_at,
+            utc_offset_minutes=int(offset.total_seconds() // 60)
+            if (offset := started_at.utcoffset()) is not None
+            else 0,
             status=ConversationStatus.OPEN,
         )
         self.session.add(conversation)
@@ -124,6 +127,10 @@ class MemoryRepository:
     def update(self, memory: Memory, data: MemoryUpdate, now: datetime) -> Memory:
         if data.content is not None:
             memory.content = data.content
+        if data.category is not None:
+            memory.category = data.category
+        if data.sensitive is not None:
+            memory.sensitive = data.sensitive
         if data.topics is not None:
             memory.topics = [str(t) for t in data.topics]
         if data.expires_at is not None:

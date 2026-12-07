@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import Boolean, ForeignKey, String, Text
+from sqlalchemy import Boolean, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.models.base import Base
@@ -14,9 +14,14 @@ class Conversation(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     user_id: Mapped[str] = mapped_column(String(64), index=True)
     started_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    # The user's UTC offset when the conversation started. SQLite keeps only
+    # UTC, and "end of 12 Dec" for expiry must mean the user's 12 Dec.
+    utc_offset_minutes: Mapped[int] = mapped_column(Integer, default=0)
     ended_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=None)
     status: Mapped[str] = mapped_column(String(16), default=ConversationStatus.OPEN)
     opt_out: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Which LLM handled extraction, so a fallback model's output can be told apart.
+    extraction_model: Mapped[str | None] = mapped_column(String(64), default=None)
 
     messages: Mapped[list["Message"]] = relationship(
         back_populates="conversation",
@@ -24,6 +29,11 @@ class Conversation(Base):
         cascade="all, delete-orphan",
         passive_deletes=True,
     )
+
+    @property
+    def local_started_at(self) -> datetime:
+        """started_at in the user's own timezone."""
+        return self.started_at.astimezone(timezone(timedelta(minutes=self.utc_offset_minutes)))
 
 
 class Message(Base):

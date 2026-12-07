@@ -36,3 +36,4 @@ class ConversationOut(BaseModel):
     ended_at: datetime | None
     status: ConversationStatus
     opt_out: bool
+    extraction_model: str | None
