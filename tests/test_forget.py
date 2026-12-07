@@ -98,6 +98,25 @@ def test_without_an_llm_an_unclear_forget_deletes_every_candidate(session):
     assert contents(session, "u1") == [C07_SPEECH["content"]]
 
 
+def test_a_forget_llm_timeout_deletes_every_candidate(session):
+    import httpx
+
+    from app.services.llm import GeminiClient
+
+    def slow(request):
+        raise httpx.ReadTimeout("took more than 5 s")
+
+    u1_history(session, with_experience=True)
+    timing_out = GeminiClient(["gemini-3.5-flash-lite"], "k", attempts_per_model=1,
+                              http=httpx.Client(transport=httpx.MockTransport(slow)))
+
+    result = Player(session, "c25", llm=timing_out).step()
+
+    assert "timeout" in result.forget.llm_error
+    assert {content for _, content in result.forget.deleted} == {
+        C13_JOB["content"], C13_EXPERIENCE["content"]}
+
+
 def test_a_failing_llm_also_errs_on_the_side_of_forgetting(session):
     u1_history(session, with_experience=True)
 

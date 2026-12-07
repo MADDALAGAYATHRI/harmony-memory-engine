@@ -46,13 +46,39 @@ def quote_in(quote: str, texts: Sequence[str]) -> bool:
     return bool(needle) and any(needle in normalise(t) for t in texts)
 
 
+# A model sometimes joins two of the user's sentences and drops the one in
+# between. We accept that, but only if every piece is the user's own words and
+# long enough to mean something, so "yes" + "ok" can't be stitched into a fact.
+MIN_WORDS_SINGLE = 2
+MIN_WORDS_PER_PIECE = 3
+_PIECE_BREAK = re.compile(r"(?<=[.!?])\s+|\s*(?:\.\.\.|…)\s*")
+
+
+def evidence_pieces(evidence: str) -> list[str]:
+    return [p for p in _PIECE_BREAK.split(evidence) if normalise(p)]
+
+
 def evidence_problem(evidence: str, messages: Sequence[Message]) -> str | None:
-    """None if the evidence is a quote from a user message, else the reason it isn't."""
+    """None if the evidence is the user's own words, else the reason it isn't.
+
+    Either one verbatim quote from a user message, or several sentences that
+    are each verbatim from user messages and at least MIN_WORDS_PER_PIECE words.
+    """
     if not normalise(evidence):
         return "no evidence quote"
-    if quote_in(evidence, user_texts(messages)):
+    users = user_texts(messages)
+    if quote_in(evidence, users):
+        if len(normalise(evidence).split()) < MIN_WORDS_SINGLE:
+            return "evidence too short"
         return None
-    if quote_in(evidence, assistant_texts(messages)):
+    pieces = evidence_pieces(evidence)
+    if len(pieces) > 1 and all(quote_in(p, users) for p in pieces):
+        if any(len(normalise(p).split()) < MIN_WORDS_PER_PIECE for p in pieces):
+            return "evidence stitched from fragments too short to mean anything"
+        return None
+    if quote_in(evidence, assistant_texts(messages)) or any(
+        quote_in(p, assistant_texts(messages)) and not quote_in(p, users) for p in pieces
+    ):
         return "evidence only in an assistant message"
     return "evidence not found in the user's messages"
 

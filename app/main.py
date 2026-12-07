@@ -13,7 +13,7 @@ from app.api.health import router as health_router
 from app.api.memories import router as memories_router
 from app.core.config import Settings, get_settings
 from app.db.session import init_db, make_engine, make_session_factory
-from app.services.llm import LLMClient, LLMError, get_llm
+from app.services.llm import LLMClient, LLMError, get_forget_llm, get_llm
 
 logger = logging.getLogger(__name__)
 
@@ -36,8 +36,12 @@ def create_app(
     settings: Settings | None = None,
     llm: LLMClient | None = None,
     clock: Callable[[], datetime] = _utc_now,
+    forget_llm: LLMClient | None = None,
 ) -> FastAPI:
-    """`llm` and `clock` can be swapped in tests (FakeLLM, a fixed time)."""
+    """`llm`, `forget_llm` and `clock` can be swapped in tests (FakeLLM, a fixed time).
+
+    An injected `llm` is also used for forgetting unless `forget_llm` is given.
+    """
     settings = settings or get_settings()
     _configure_logging()
 
@@ -53,10 +57,11 @@ def create_app(
         app.state.engine = engine
         app.state.session_factory = make_session_factory(engine)
         app.state.clock = clock
-        app.state.llm = llm
-        if app.state.llm is None:
+        app.state.llm, app.state.forget_llm = llm, forget_llm or llm
+        if llm is None:
             try:
                 app.state.llm = get_llm(settings)
+                app.state.forget_llm = forget_llm or get_forget_llm(settings)
             except LLMError as exc:
                 # Chat, forget and memory endpoints still work; extraction waits.
                 logger.warning("LLM not configured: %s", exc)

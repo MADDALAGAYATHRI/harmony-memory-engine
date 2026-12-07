@@ -12,6 +12,7 @@ from app.services.llm import (
     LLMResponse,
     TokenUsage,
     generate_json,
+    get_forget_llm,
     get_llm,
 )
 
@@ -200,7 +201,9 @@ def test_model_list_comes_from_settings_in_order_without_blanks_or_repeats():
     settings = Settings(_env_file=None, llm_model="gemini-2.5-flash",
                         llm_fallback_models=" gemini-3.5-flash, ,gemini-2.5-flash,gemini-3.5-flash-lite ")
     assert settings.llm_models == MODELS
-    assert Settings(_env_file=None).llm_timeout_seconds == 30.0
+    defaults = Settings(_env_file=None)
+    assert defaults.llm_models == ["gemini-3.5-flash-lite", "gemma-4-31b-it", "gemini-2.5-flash"]
+    assert (defaults.llm_timeout_seconds, defaults.forget_llm_timeout_seconds) == (90.0, 5.0)
 
 
 def test_get_llm_needs_gemini_and_a_key():
@@ -208,8 +211,32 @@ def test_get_llm_needs_gemini_and_a_key():
         get_llm(Settings(_env_file=None, llm_provider="openai", llm_api_key="k"))
     with pytest.raises(LLMError, match="key"):
         get_llm(Settings(_env_file=None, llm_api_key=""))
-    llm = get_llm(Settings(_env_file=None, llm_api_key="k", llm_fallback_models="gemini-3.5-flash"))
-    assert isinstance(llm, GeminiClient) and llm.models == ["gemini-2.5-flash", "gemini-3.5-flash"]
+    llm = get_llm(Settings(_env_file=None, llm_api_key="k", llm_fallback_models="gemma-4-31b-it"))
+    assert isinstance(llm, GeminiClient) and llm.models == ["gemini-3.5-flash-lite", "gemma-4-31b-it"]
+
+
+def test_forget_client_uses_the_main_model_once_with_a_short_timeout():
+    forget_llm = get_forget_llm(Settings(_env_file=None, llm_api_key="k"))
+    assert forget_llm.models == ["gemini-3.5-flash-lite"]
+    assert forget_llm._attempts == 1
+    assert forget_llm._http.timeout.read == 5.0
+    assert get_llm(Settings(_env_file=None, llm_api_key="k"))._http.timeout.read == 90.0
+
+
+def test_one_attempt_per_model_means_no_retry_and_no_wait():
+    gemini = ScriptedGemini({"gemini-2.5-flash": [TIMEOUT]})
+    sleeps = []
+    one_shot = GeminiClient(["gemini-2.5-flash"], "k", attempts_per_model=1, sleep=sleeps.append,
+                            http=httpx.Client(transport=httpx.MockTransport(gemini)))
+    with pytest.raises(LLMError, match="timeout"):
+        one_shot.generate("s", "p")
+    assert gemini.models_called == ["gemini-2.5-flash"] and sleeps == []
+
+
+def test_gemma_gets_thinking_level_minimal():
+    gemini = ScriptedGemini({"gemma-4-31b-it": [ok()]})
+    client(gemini).generate("s", "p", model="gemma-4-31b-it")
+    assert gemini.requests[0][1]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "minimal"}
 
 
 def test_llm_response_records_the_model():

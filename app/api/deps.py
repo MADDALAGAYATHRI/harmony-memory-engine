@@ -13,7 +13,13 @@ from app.services.llm import LLMClient
 
 
 def get_llm(request: Request) -> LLMClient | None:
+    """For extraction (background)."""
     return request.app.state.llm
+
+
+def get_forget_llm(request: Request) -> LLMClient | None:
+    """For choosing what to forget (while the user waits)."""
+    return request.app.state.forget_llm
 
 
 def get_now(request: Request) -> datetime:

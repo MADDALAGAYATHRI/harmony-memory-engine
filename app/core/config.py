@@ -16,10 +16,14 @@ class Settings(BaseSettings):
 
     # LLM used for memory extraction.
     llm_provider: str = "gemini"
-    llm_model: str = "gemini-2.5-flash"
+    llm_model: str = "gemini-3.5-flash-lite"
     # Comma-separated; tried in order when the model above is overloaded.
-    llm_fallback_models: str = ""
-    llm_timeout_seconds: float = 30.0
+    llm_fallback_models: str = "gemma-4-31b-it,gemini-2.5-flash"
+    # Extraction runs in the background, so a slow fallback (Gemma) is fine.
+    llm_timeout_seconds: float = 90.0
+    # Choosing what to forget happens while the user waits: main model only,
+    # one attempt, short timeout; if it fails, every candidate is deleted.
+    forget_llm_timeout_seconds: float = 5.0
     # Read from GEMINI_API_KEY, or HARMONY_LLM_API_KEY as a fallback.
     llm_api_key: SecretStr | None = Field(
         default=None,

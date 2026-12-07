@@ -118,9 +118,13 @@ class _Choice(BaseModel):
 
 CHOOSE_SYSTEM_PROMPT = """\
 The user asked a chat assistant to forget something. You get their request and
-a list of remembered facts about them. Return JSON {"memory_ids": [...]} with
-the ids of the facts the request refers to; it may be several, or none.
-Use only ids from the list. Return {"memory_ids": []} if none clearly match."""
+a list of remembered facts about them. Return JSON {"memory_ids": [...]}.
+
+Pick the ONE fact that is the closest match to what they asked to forget.
+Return more than one only if the request clearly covers several facts
+(e.g. "forget everything about my job", "forget both"). A fact that merely
+mentions the same place, person or word is not enough.
+Use only ids from the list. Return {"memory_ids": []} if none match."""
 
 
 def choose_with_llm(llm: LLMClient, request: str, options: Sequence[Memory]) -> list[Memory]:

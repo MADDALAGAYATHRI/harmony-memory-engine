@@ -7,7 +7,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request,
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.deps import get_conversation, get_llm, get_now
+from app.api.deps import get_conversation, get_forget_llm, get_llm, get_now
 from app.db.repository import ConversationRepository
 from app.db.session import get_session
 from app.models import Conversation
@@ -61,7 +61,7 @@ def add_message(
     body: MessageCreate,
     conversation: Conversation = Depends(get_conversation),
     session: Session = Depends(get_session),
-    llm: LLMClient | None = Depends(get_llm),
+    llm: LLMClient | None = Depends(get_forget_llm),
     now: datetime = Depends(get_now),
 ) -> MessageHandled:
     _require_open(conversation)

@@ -32,9 +32,11 @@ OVERLOADED_STATUSES = frozenset({429, 503})
 # gemini-2.5-flash and gemini-3.5-flash. Models that reject 0 get their lowest
 # setting here. Checked against the live API on 2026-12-07:
 #   gemini-3.5-flash-lite: thinkingBudget 0 -> HTTP 400; lowest is thinkingLevel "minimal".
+#   gemma-4-31b-it: "Thinking budget is not supported"; thinkingLevel "minimal" works.
 THINKING_OFF: dict[str, Any] = {"thinkingBudget": 0}
 LOWEST_THINKING: dict[str, dict[str, Any]] = {
     "gemini-3.5-flash-lite": {"thinkingLevel": "minimal"},
+    "gemma-4-31b-it": {"thinkingLevel": "minimal"},
 }
 
 T = TypeVar("T")
@@ -88,6 +90,7 @@ class GeminiClient:
         timeout: float = 30.0,
         retry_wait: float = 2.0,
         sleep: Callable[[float], None] = time.sleep,
+        attempts_per_model: int = 2,
     ) -> None:
         if isinstance(models, str):
             raise TypeError("models must be a list of model names, not a string")
@@ -98,17 +101,18 @@ class GeminiClient:
         self._http = http or httpx.Client(timeout=timeout)
         self._retry_wait = retry_wait
         self._sleep = sleep
+        self._attempts = attempts_per_model
 
     def generate(self, system: str, prompt: str, model: str | None = None) -> LLMResponse:
         failures: list[str] = []
         for name in [model] if model else self.models:
-            for attempt in range(2):
+            for attempt in range(self._attempts):
                 try:
                     return self._call(name, system, prompt)
                 except ModelOverloaded as exc:
                     failures.append(f"{name} attempt {attempt + 1}: {exc}")
                     logger.warning("%s overloaded (%s), attempt %d", name, exc, attempt + 1)
-                    if attempt == 0:
+                    if attempt + 1 < self._attempts:
                         self._sleep(self._retry_wait)
         raise LLMError("All models overloaded: " + "; ".join(failures))
 
@@ -216,13 +220,24 @@ def generate_json(
     raise LLMError(f"{model} returned unusable JSON twice: {last_error}")
 
 
-def get_llm(settings: Settings) -> LLMClient:
+def _api_key(settings: Settings) -> str:
     if settings.llm_provider != "gemini":
         raise LLMError(f"Unsupported LLM provider: {settings.llm_provider!r}")
     if settings.llm_api_key is None or not settings.llm_api_key.get_secret_value():
         raise LLMError("No Gemini API key: set GEMINI_API_KEY in .env")
+    return settings.llm_api_key.get_secret_value()
+
+
+def get_llm(settings: Settings) -> LLMClient:
+    """For extraction: the full model list, retries and fallbacks, long timeout."""
+    return GeminiClient(settings.llm_models, _api_key(settings), timeout=settings.llm_timeout_seconds)
+
+
+def get_forget_llm(settings: Settings) -> LLMClient:
+    """For choosing what to forget while the user waits: main model, one try, short timeout."""
     return GeminiClient(
-        settings.llm_models,
-        settings.llm_api_key.get_secret_value(),
-        timeout=settings.llm_timeout_seconds,
+        settings.llm_models[:1],
+        _api_key(settings),
+        timeout=settings.forget_llm_timeout_seconds,
+        attempts_per_model=1,
     )

@@ -37,6 +37,41 @@ def test_made_up_or_missing_evidence_is_rejected():
     assert evidence_problem("...", C01) == "no evidence quote"
 
 
+C08 = msgs(
+    (Role.USER, "I was diagnosed with type 2 diabetes last year. What should I eat before a long run so "
+                "my sugar doesn't crash? Please remember this for future advice."),
+    (Role.ASSISTANT, "Before a long run, a mix of slower carbs and some protein. Check your glucose before."),
+    (Role.USER, "Thanks. My daughter Maya is 8"),
+    (Role.USER, "yes"),
+    (Role.USER, "ok"),
+)
+
+
+def test_sentences_stitched_from_the_users_own_words_are_accepted():
+    # What Gemma 4 sent for c08: two sentences with the middle one left out.
+    gemma = "I was diagnosed with type 2 diabetes last year. Please remember this for future advice."
+    assert evidence_problem(gemma, C08) is None
+    assert evidence_problem("I was diagnosed with type 2 diabetes ... remember this for future advice", C08) is None
+
+
+def test_stitched_pieces_must_each_be_long_enough():
+    assert evidence_problem("yes. ok.", C08) == "evidence stitched from fragments too short to mean anything"
+    assert evidence_problem("Please remember this for future advice. yes.", C08) == \
+        "evidence stitched from fragments too short to mean anything"
+
+
+def test_a_single_tiny_quote_is_rejected():
+    assert evidence_problem("yes", C08) == "evidence too short"
+    assert evidence_problem("I'm vegetarian", C01) is None  # two words is enough on its own
+
+
+def test_stitched_pieces_must_all_be_from_the_user():
+    with_assistant = "I was diagnosed with type 2 diabetes last year. Check your glucose before."
+    assert evidence_problem(with_assistant, C08) == "evidence only in an assistant message"
+    made_up = "I was diagnosed with type 2 diabetes last year. I am on insulin every day."
+    assert evidence_problem(made_up, C08) == "evidence not found in the user's messages"
+
+
 def test_evidence_from_a_redacted_message_is_rejected():
     redacted = msgs((Role.USER, "I hate cilantro"), redacted=(0,))
     assert evidence_problem("I hate cilantro", redacted) is not None
