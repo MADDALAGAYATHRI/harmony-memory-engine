@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.db.repository import ConversationRepository, MemoryRepository
 from app.models import Memory, Message
 from app.models.enums import Role
-from app.services.llm import LLMClient, LLMError, generate_json
+from app.services.llm import LLMClient, LLMError, TokenUsage, generate_json
 from app.services.topics import CATEGORY_TOPICS, keywords, topics_of
 
 logger = logging.getLogger(__name__)
@@ -127,14 +127,17 @@ mentions the same place, person or word is not enough.
 Use only ids from the list. Return {"memory_ids": []} if none match."""
 
 
-def choose_with_llm(llm: LLMClient, request: str, options: Sequence[Memory]) -> list[Memory]:
+def choose_with_llm(
+    llm: LLMClient, request: str, options: Sequence[Memory]
+) -> tuple[list[Memory], TokenUsage]:
     listing = "\n".join(f"{m.id}: {m.content}" for m in options)
     result = generate_json(
         llm, CHOOSE_SYSTEM_PROMPT, f"Request: {request}\n\nFacts:\n{listing}\n",
         parse=_Choice.model_validate_json,
     )
     chosen = set(result.value.memory_ids)
-    return [m for m in options if m.id in chosen]  # never anything outside the candidates
+    # Never anything outside the candidates.
+    return [m for m in options if m.id in chosen], result.usage
 
 
 # --- doing it -----------------------------------------------------------------------
@@ -147,6 +150,7 @@ class ForgetResult:
     redacted_message_ids: list[int] = field(default_factory=list)
     used_llm: bool = False
     llm_error: str | None = None
+    usage: TokenUsage = field(default_factory=TokenUsage)
 
 
 def forget(
@@ -179,7 +183,7 @@ def forget(
         to_delete = found
         if ambiguous and llm is not None:
             try:
-                to_delete = choose_with_llm(llm, message.content, found)
+                to_delete, result.usage = choose_with_llm(llm, message.content, found)
                 result.used_llm = True
             except LLMError as exc:
                 result.llm_error = str(exc)  # keep every candidate: err on forgetting
