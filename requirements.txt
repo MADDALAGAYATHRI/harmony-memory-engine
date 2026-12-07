@@ -1,0 +1,10 @@
+# Runtime
+fastapi==0.165.2
+uvicorn==0.55.0
+SQLAlchemy==2.1.10
+pydantic==2.14.4
+pydantic-settings==2.16.4
+
+# Testing (httpx is required by FastAPI's TestClient)
+pytest==9.2.0
+httpx==0.29.0

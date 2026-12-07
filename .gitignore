@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+
+# Secrets: never commit real keys; copy .env.example to .env instead
+.env
+
+# Local SQLite databases
+*.db
+*.db-journal
+*.sqlite3
+
+# Editor / OS leftovers (e.g. the ".~nversations.jsonl" lock file)
+.~*
+~$*
+.DS_Store
+.vscode/
+.idea/
