@@ -56,7 +56,7 @@ class OpOutcome:
 class ExtractionReport:
     conversation_id: str
     user_id: str
-    status: Literal["processed", "skipped", "failed", "already_done"]
+    status: Literal["processed", "skipped", "failed", "already_done", "busy"]
     detail: str | None = None
     model: str | None = None  # the LLM that answered (None if no call was made)
     raw_outputs: list[str] = field(default_factory=list)
@@ -86,6 +86,11 @@ def process_conversation(
     report = ExtractionReport(conversation_id, conversation.user_id, status="processed")
     if conversation.status in (ConversationStatus.PROCESSED, ConversationStatus.SKIPPED):
         report.status = "already_done"
+        return report
+    # Only one run per conversation: a second one (a retry racing the
+    # background task) stops here instead of storing everything twice.
+    if not conversations.claim_for_extraction(conversation_id):
+        report.status = "busy"
         return report
 
     now = now or conversation.local_started_at
@@ -138,6 +143,9 @@ def process_conversation(
         session.commit()
     except Exception:
         session.rollback()
+        # Release the claim so the conversation can be retried.
+        conversations.set_status(conversation, ConversationStatus.ENDED, ended_at=now)
+        session.commit()
         raise
     return report
 

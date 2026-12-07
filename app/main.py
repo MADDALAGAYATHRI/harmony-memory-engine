@@ -1,18 +1,45 @@
 """FastAPI entry point. Run with: uvicorn app.main:app --reload"""
 
-from collections.abc import AsyncIterator
+import logging
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 from fastapi import FastAPI
 from sqlalchemy.exc import SQLAlchemyError
 
+from app.api.conversations import router as conversations_router
 from app.api.health import router as health_router
+from app.api.memories import router as memories_router
 from app.core.config import Settings, get_settings
 from app.db.session import init_db, make_engine, make_session_factory
+from app.services.llm import LLMClient, LLMError, get_llm
+
+logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def _configure_logging() -> None:
+    """Show the app's own INFO logs next to uvicorn's (it only configures its own loggers)."""
+    app_logger = logging.getLogger("app")
+    if not app_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(levelname)s:     %(name)s: %(message)s"))
+        app_logger.addHandler(handler)
+        app_logger.setLevel(logging.INFO)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def create_app(
+    settings: Settings | None = None,
+    llm: LLMClient | None = None,
+    clock: Callable[[], datetime] = _utc_now,
+) -> FastAPI:
+    """`llm` and `clock` can be swapped in tests (FakeLLM, a fixed time)."""
     settings = settings or get_settings()
+    _configure_logging()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -25,11 +52,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             pass
         app.state.engine = engine
         app.state.session_factory = make_session_factory(engine)
+        app.state.clock = clock
+        app.state.llm = llm
+        if app.state.llm is None:
+            try:
+                app.state.llm = get_llm(settings)
+            except LLMError as exc:
+                # Chat, forget and memory endpoints still work; extraction waits.
+                logger.warning("LLM not configured: %s", exc)
         yield
         engine.dispose()
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.include_router(health_router)
+    app.include_router(conversations_router)
+    app.include_router(memories_router)
     return app
 
 

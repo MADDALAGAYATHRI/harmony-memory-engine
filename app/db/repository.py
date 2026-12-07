@@ -11,7 +11,7 @@ replaying the dataset gives the same result on any day.
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.models import Conversation, Memory, Message
@@ -77,6 +77,23 @@ class ConversationRepository:
         if opt_out is not None:
             conversation.opt_out = opt_out
         self.session.flush()
+
+    def claim_for_extraction(self, conversation_id: str) -> bool:
+        """Atomically mark the conversation as being processed.
+
+        A single UPDATE ... WHERE status IN (open, ended), so if two runs race,
+        exactly one gets True. Committed at once so other sessions see it.
+        """
+        result = self.session.execute(
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.status.in_([ConversationStatus.OPEN, ConversationStatus.ENDED]),
+            )
+            .values(status=ConversationStatus.PROCESSING)
+        )
+        self.session.commit()
+        return result.rowcount == 1
 
     def delete_messages(self, conversation_id: str) -> int:
         result = self.session.execute(

@@ -14,7 +14,8 @@ class Role(StrEnum):
 
 class ConversationStatus(StrEnum):
     OPEN = "open"            # messages still arriving
-    ENDED = "ended"          # waiting for extraction
+    ENDED = "ended"          # waiting for extraction (or for a retry after a failure)
+    PROCESSING = "processing"  # claimed by one extraction run; others keep out
     PROCESSED = "processed"  # extraction done, messages deleted
     SKIPPED = "skipped"      # user opted out; nothing extracted, messages deleted
 

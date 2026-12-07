@@ -17,6 +17,7 @@ delete every candidate: deleting too much is recoverable (the user can say it
 again), keeping something they asked us to forget is not.
 """
 
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -30,6 +31,8 @@ from app.models import Memory, Message
 from app.models.enums import Role
 from app.services.llm import LLMClient, LLMError, generate_json
 from app.services.topics import CATEGORY_TOPICS, keywords, topics_of
+
+logger = logging.getLogger(__name__)
 
 # "forget ...", "stop remembering ..."; not "don't forget ..." or "I forgot ...".
 _FORGET = re.compile(
@@ -183,4 +186,9 @@ def forget(
     for memory in to_delete:
         result.deleted.append((memory.id, memory.content))
         memories.delete(user_id, memory.id)
+    logger.info(
+        "forget (%s) for %s: deleted %s, hid messages %s, llm=%s%s",
+        request.kind, user_id, [i for i, _ in result.deleted], result.redacted_message_ids,
+        result.used_llm, f", llm error: {result.llm_error}" if result.llm_error else "",
+    )
     return result

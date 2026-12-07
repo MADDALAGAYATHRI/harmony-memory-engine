@@ -407,6 +407,25 @@ def test_an_error_while_applying_rolls_everything_back(session, monkeypatch):
 
     assert stored(session, "u1") == []  # the first add was rolled back too
     assert len(ConversationRepository(session).list_messages("c01")) == 4
+    # The claim is released, so it can be retried.
+    assert ConversationRepository(session).get("c01").status == ConversationStatus.ENDED
+
+
+def test_a_second_run_while_one_is_in_progress_stays_out(session):
+    make_conversation(session, *C01)
+    assert ConversationRepository(session).claim_for_extraction("c01") is True  # run 1 holds it
+    llm = FakeLLM.returning([add("Is vegetarian.", "I'm vegetarian", "diet")])
+
+    report = process_conversation(session, "c01", llm)  # run 2
+
+    assert report.status == "busy"
+    assert llm.calls == [] and stored(session, "u1") == []
+
+
+def test_only_one_of_two_claims_wins(session):
+    make_conversation(session, *C01)
+    repo = ConversationRepository(session)
+    assert [repo.claim_for_extraction("c01"), repo.claim_for_extraction("c01")] == [True, False]
 
 
 def test_processing_twice_is_a_no_op(session):

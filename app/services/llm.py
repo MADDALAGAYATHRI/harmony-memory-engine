@@ -12,6 +12,7 @@ Every response records which model produced it.
 """
 
 import json
+import logging
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
@@ -20,6 +21,8 @@ from typing import Any, Protocol, TypeVar
 import httpx
 
 from app.core.config import Settings
+
+logger = logging.getLogger(__name__)
 
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
@@ -104,6 +107,7 @@ class GeminiClient:
                     return self._call(name, system, prompt)
                 except ModelOverloaded as exc:
                     failures.append(f"{name} attempt {attempt + 1}: {exc}")
+                    logger.warning("%s overloaded (%s), attempt %d", name, exc, attempt + 1)
                     if attempt == 0:
                         self._sleep(self._retry_wait)
         raise LLMError("All models overloaded: " + "; ".join(failures))
