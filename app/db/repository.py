@@ -53,10 +53,13 @@ class ConversationRepository:
         return message
 
     def list_messages(self, conversation_id: str) -> list[Message]:
+        """Read from the database every time (populate_existing), so a message
+        another session hid since it was first loaded shows up as hidden."""
         stmt = (
             select(Message)
             .where(Message.conversation_id == conversation_id)
             .order_by(Message.id)
+            .execution_options(populate_existing=True)
         )
         return list(self.session.scalars(stmt))
 
@@ -94,6 +97,23 @@ class ConversationRepository:
         )
         self.session.commit()
         return result.rowcount == 1
+
+    def unextracted_user_messages(self, user_id: str) -> list[Message]:
+        """The user's visible messages in all their conversations not yet extracted."""
+        stmt = (
+            select(Message)
+            .join(Conversation, Message.conversation_id == Conversation.id)
+            .where(
+                Conversation.user_id == user_id,
+                Conversation.status.in_(
+                    [ConversationStatus.OPEN, ConversationStatus.ENDED, ConversationStatus.PROCESSING]
+                ),
+                Message.role == Role.USER,
+                Message.redacted.is_(False),
+            )
+            .order_by(Message.id)
+        )
+        return list(self.session.scalars(stmt))
 
     def delete_messages(self, conversation_id: str) -> int:
         result = self.session.execute(

@@ -5,7 +5,9 @@ Runs after the conversation ends, never while the user waits for a reply:
 1. Opt-out check in code: if the user asked not to save the chat, skip it
    without calling the LLM.
 2. One LLM call: policy prompt + existing memories + transcript -> operations.
-3. Every operation passes attribution and privacy checks in plain Python.
+3. Every operation passes attribution and privacy checks in plain Python,
+   against the messages as they are after the call (a forget may have hidden
+   some meanwhile).
 4. Surviving operations are applied in one transaction; an "add" for a
    single-value slot that is already filled becomes an update.
 5. The transcript is deleted, so nothing forgotten can survive in it.
@@ -121,6 +123,10 @@ def process_conversation(
         report.status, report.detail = "failed", str(exc)
         return report
     report.raw_outputs, report.usage, report.model = result.raw_outputs, result.usage, result.model
+    # A forget may have come in (from another chat) while the model was
+    # working: re-read the messages, so evidence from a message hidden since
+    # then no longer counts and the forgotten fact isn't stored.
+    messages = conversations.list_messages(conversation_id)
 
     # 3 + 4. Check and apply every operation in one transaction.
     sharing = (not result.value.account_holder_speaking) or attribution.detect_account_sharing(

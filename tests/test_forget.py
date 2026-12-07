@@ -9,7 +9,7 @@ from datetime import timedelta
 import pytest
 
 from app.db.repository import ConversationRepository, MemoryRepository
-from app.models.enums import Category
+from app.models.enums import Category, ConversationStatus
 from app.schemas.memory import MemoryCreate
 from app.services.extraction import process_conversation
 from app.services.chat import FORGOT_REPLY, handle_user_message, is_recall
@@ -275,8 +275,15 @@ def test_ordinary_messages_pass_through_untouched(session):
     ("delete that from your memory", ForgetRequest("bare")),
     ("I don't want that stored", ForgetRequest("bare")),
     ("please forget everything about me", ForgetRequest("everything")),
+    ("Could you please forget that I moved to Pune?", ForgetRequest("specific", "I moved to Pune")),
+    ("ok, forget my address", ForgetRequest("specific", "my address")),
     ("don't forget to add cilantro", None),
     ("I forgot my keys", None),
+    # Mentioning "forget" is not asking us to forget.
+    ("I forget the name of that cafe in Pune, any ideas?", None),
+    ("I always forget my keys, any tips?", None),
+    ("Forget the formal tone, make it funny", None),
+    ("please don't forget my sister's birthday", None),
     ("help me delete a file in python", None),
     ("remove the cilantro from the recipe", None),
     ("what do you remember about me?", None),
@@ -305,3 +312,69 @@ def test_keyword_match_beats_topic_match(session):
              now=NOW)
     found, ambiguous = candidates("the sangeet speech", repo.list_for_user("u1"))
     assert found == [speech] and not ambiguous
+
+
+def test_saying_i_forget_something_deletes_nothing(session):
+    play(session, "c19", [add("Lives in Pune.", "I moved to Pune", "location", slot="location")])
+    player = Player(session, "c25")
+
+    result = handle_user_message(session, "c25", "I forget the name of that cafe in Pune, any ideas?", player.now)
+
+    assert result.intent is None and result.reply is None and result.forget is None
+    assert contents(session, "u1") == ["Lives in Pune."]
+    assert not ConversationRepository(session).list_messages("c25")[0].redacted
+
+
+# --- forgetting reaches the user's other chats -------------------------------------------
+
+
+def chat(session, cid, *texts, user="u1"):
+    ConversationRepository(session).create(user, NOW, cid)
+    session.commit()
+    for text in texts:
+        handle_user_message(session, cid, text, NOW)
+
+
+def test_a_forget_in_one_chat_hides_the_fact_in_a_chat_still_waiting_for_extraction(session):
+    chat(session, "laptop", "By the way, I'm vegetarian now.", "What can I cook tonight?")
+    repo = ConversationRepository(session)
+    repo.set_status(repo.get("laptop"), ConversationStatus.ENDED, ended_at=NOW)  # ended, not extracted yet
+    session.commit()
+
+    chat(session, "phone", "Forget that I'm vegetarian.")
+    llm = FakeLLM.returning([add("Is vegetarian.", "I'm vegetarian now", "diet", slot="diet")])
+    report = process_conversation(session, "laptop", llm)
+
+    assert "vegetarian" not in llm.calls[0][1]  # the model never sees it
+    assert [o.reason for o in report.blocked] == ["evidence not found in the user's messages"]
+    assert contents(session, "u1") == []
+
+
+def test_a_forget_reaches_a_chat_still_open_on_another_device(session):
+    chat(session, "laptop", "I'm vegetarian now.", "Also I hate cilantro.")
+    chat(session, "phone", "Forget that I'm vegetarian.")
+
+    hidden = {m.content: m.redacted for m in ConversationRepository(session).list_messages("laptop")}
+    assert hidden == {"I'm vegetarian now.": True, "Also I hate cilantro.": False}
+
+
+def test_forget_everything_hides_every_chat_not_yet_extracted(session):
+    chat(session, "laptop", "I'm vegetarian now.")
+    chat(session, "phone", "please forget everything about me")
+
+    assert all(m.redacted for m in ConversationRepository(session).list_messages("laptop"))
+
+
+def test_a_bare_forget_only_hides_the_message_just_before_it_in_the_same_chat(session):
+    chat(session, "laptop", "I'm vegetarian now.")
+    chat(session, "phone", "I moved to Pune.", "forget that")
+
+    assert not ConversationRepository(session).list_messages("laptop")[0].redacted
+    assert ConversationRepository(session).list_messages("phone")[0].redacted
+
+
+def test_a_forget_never_touches_another_users_chats(session):
+    chat(session, "theirs", "I'm vegetarian now.", user="u2")
+    chat(session, "mine", "Forget that I'm vegetarian.")
+
+    assert not ConversationRepository(session).list_messages("theirs")[0].redacted

@@ -13,7 +13,8 @@ import re
 from collections.abc import Sequence
 
 from app.models.enums import Category, Sensitivity
-from app.services.attribution import quote_in
+from app.services.attribution import normalise, quote_in
+from app.services.phrasing import said_as_request
 
 _KEYWORDS: dict[Sensitivity, re.Pattern[str]] = {
     Sensitivity.CHILD: re.compile(
@@ -34,22 +35,29 @@ _KEYWORDS: dict[Sensitivity, re.Pattern[str]] = {
         r"sikhism|catholic|prayer|prayers|worship|atheist)\b",
         re.IGNORECASE,
     ),
-    # Allergies and intolerances are left out on purpose: a novel's character
-    # with an allergy is a project note, not the user's health.
+    # Allergies and intolerances count too. A character's allergy in a story
+    # memory is blocked with them; the prompt tells the model to leave
+    # characters' health out of project memories, so that should be rare.
     Sensitivity.HEALTH: re.compile(
         r"\b(diabetes|diabetic|diagnosed|diagnosis|medication|medicine|insulin|metformin|"
         r"blood sugar|glucose|prescription|therapy|therapist|depression|anxiety|"
-        r"pregnant|pregnancy|cancer|surgery|disorder|chronic|injury|injured|blood pressure)\b",
+        r"pregnant|pregnancy|cancer|surgery|disorder|chronic|injury|injured|blood pressure|"
+        r"allergy|allergies|allergic|anaphyla\w*|epipen|intolerance|intolerances|intolerant|"
+        r"coeliac|celiac|asthma|asthmatic|inhaler|eczema|epilepsy|epileptic|seizures?|"
+        r"migraines?|adhd|autism|autistic|ibs|crohn'?s|arthritis|hypertension|cholesterol)\b",
         re.IGNORECASE,
     ),
 }
 
 NEVER_STORED = (Sensitivity.CHILD, Sensitivity.MONEY, Sensitivity.RELIGION)
 
-# The user has to ask: "please remember this", "keep that in mind", ...
+# The user has to ask: "please remember this", "keep that in mind", ... said
+# as a request (said_as_request), so "I never remember to check my sugar" or
+# "I don't remember my dose" is not consent.
 _CONSENT = re.compile(
     r"\b(remember|keep (this|that|it) in mind|take (this|that|it) into account|"
-    r"save (this|that)|store (this|that)|note (this|that) down|don'?t forget)\b",
+    r"(save|store|note) (this|that|it)( down)?|make a note of (this|that|it)|"
+    r"don'?t forget (this|that|it))\b",
     re.IGNORECASE,
 )
 
@@ -74,9 +82,19 @@ def effective_sensitivity(
 
 def is_explicit_consent(consent_quote: str | None, user_texts: Sequence[str]) -> bool:
     """The quote must be the user's own words and actually ask us to remember."""
-    return bool(
-        consent_quote and _CONSENT.search(consent_quote) and quote_in(consent_quote, user_texts)
-    )
+    if not consent_quote or not quote_in(consent_quote, user_texts):
+        return False
+    # Judge the ask where the user wrote it, not in the quote: "remember to
+    # check my sugar" cut out of "I never remember to check my sugar" is no ask.
+    needle = normalise(consent_quote)
+    for text in user_texts:
+        text = text.replace("’", "'")
+        if needle not in normalise(text):
+            continue
+        for match in _CONSENT.finditer(text):
+            if said_as_request(text, match.start()) and normalise(match.group()) in needle:
+                return True
+    return False
 
 
 def privacy_problem(

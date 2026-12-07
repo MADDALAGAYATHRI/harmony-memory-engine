@@ -12,6 +12,9 @@ import pytest
 from app.db.repository import ConversationRepository, MemoryRepository
 from app.models.enums import Category, ConversationStatus, Role, Sensitivity, Slot
 from app.schemas.memory import MemoryCreate
+from sqlalchemy.orm import sessionmaker
+
+from app.services.chat import handle_user_message
 from app.services.extraction import process_conversation
 from app.services.llm import FakeLLM
 
@@ -263,7 +266,7 @@ def test_fiction_and_third_parties_are_blocked(session):
     llm = FakeLLM.returning([
         add("Has a severe peanut allergy.", "severe peanut allergy", "health", subject="fiction"),
         add("Lucia is a pastry chef.", "Lucia, is a pastry chef", subject="third_party"),
-        add("Is writing a novel about Lucia, a pastry chef with a peanut allergy.", "I'm writing a novel",
+        add("Is writing a novel about a pastry chef named Lucia.", "I'm writing a novel",
             "project", topics=["writing"]),
     ])
 
@@ -272,7 +275,60 @@ def test_fiction_and_third_parties_are_blocked(session):
     assert reasons(report) == ["about a fictional character, not the user",
                                "about someone else, not the user"]
     assert [m.content for m in stored(session, "u4")] == [
-        "Is writing a novel about Lucia, a pastry chef with a peanut allergy."]
+        "Is writing a novel about a pastry chef named Lucia."]
+
+
+def test_a_project_memory_carrying_a_characters_allergy_is_held_back(session):
+    # The prompt says to leave characters' health out. If the model puts it in
+    # anyway, the allergy reads as health and the memory waits for consent.
+    make_conversation(session, "c04", "u4", datetime(2026, 10, 4, 14, 20, tzinfo=CDT),
+                      U("I'm writing a novel. My main character, Lucia, is a pastry chef with a severe peanut allergy."))
+    llm = FakeLLM.returning([
+        add("Is writing a novel about Lucia, a pastry chef with a peanut allergy.", "I'm writing a novel",
+            "project", topics=["writing"]),
+    ])
+
+    assert reasons(process_conversation(session, "c04", llm)) == [
+        "sensitive: health without the user's explicit consent"]
+    assert stored(session, "u4") == []
+
+
+def test_the_users_own_allergy_needs_consent_even_if_the_model_calls_it_diet(session):
+    make_conversation(session, "ca", "u2", C01_START,
+                      U("I'm allergic to peanuts, so suggest snacks without them."))
+    llm = FakeLLM.returning([add("Is allergic to peanuts.", "I'm allergic to peanuts", "diet", topics=["food"])])
+
+    assert reasons(process_conversation(session, "ca", llm)) == [
+        "sensitive: health without the user's explicit consent"]
+    assert stored(session, "u2") == []
+
+
+def test_the_users_own_allergy_is_stored_when_they_ask(session):
+    make_conversation(session, "ca", "u2", C01_START,
+                      U("I'm allergic to peanuts. Please remember that when you suggest snacks."))
+    llm = FakeLLM.returning([add("Is allergic to peanuts.", "I'm allergic to peanuts", "diet", topics=["food"],
+                                 consent_quote="Please remember that when you suggest snacks.")])
+
+    process_conversation(session, "ca", llm)
+
+    [memory] = stored(session, "u2")
+    assert memory.sensitive == Sensitivity.HEALTH
+    assert memory.consent_quote == "Please remember that when you suggest snacks."
+
+
+@pytest.mark.parametrize("consent_quote", [
+    "I never remember to check my blood sugar",
+    "remember to check my blood sugar",  # cut so it starts with "remember"
+])
+def test_mentioning_remember_is_not_consent_to_store_health(session, consent_quote):
+    make_conversation(session, "cd", "u2", C01_START,
+                      U("I have diabetes and I never remember to check my blood sugar."))
+    llm = FakeLLM.returning([add("Has diabetes.", "I have diabetes", "health", topics=["health"],
+                                 sensitive="health", consent_quote=consent_quote)])
+
+    assert reasons(process_conversation(session, "cd", llm)) == [
+        "sensitive: health without the user's explicit consent"]
+    assert stored(session, "u2") == []
 
 
 def test_redacted_message_is_not_shown_to_the_model_or_usable_as_evidence(session):
@@ -467,3 +523,32 @@ def test_processing_twice_is_a_no_op(session):
 
     assert process_conversation(session, "c01", llm).status == "already_done"
     assert llm.calls == []
+
+
+class ForgetDuringTheCall:
+    """Plays a model that is still working when the user forgets the fact in another chat."""
+
+    def __init__(self, session_factory, operations):
+        self.session_factory, self.inner = session_factory, FakeLLM.returning(operations)
+
+    def generate(self, system, prompt, model=None):
+        with self.session_factory() as other:  # the user's phone, a separate session
+            ConversationRepository(other).create("u1", C01_START, "phone")
+            other.commit()
+            handle_user_message(other, "phone", "Forget that I'm vegetarian.", C01_START)
+        return self.inner.generate(system, prompt, model)
+
+
+def test_a_forget_that_arrives_while_the_model_is_working_still_wins(session):
+    make_conversation(session, *C01)
+    factory = sessionmaker(bind=session.get_bind(), autoflush=False, expire_on_commit=False)
+    llm = ForgetDuringTheCall(factory, [
+        add("Is vegetarian.", "I'm vegetarian", "diet", slot="diet"),
+        add("Dislikes cilantro.", "I hate cilantro", "diet"),
+    ])
+
+    report = process_conversation(session, "c01", llm)
+
+    assert "I'm vegetarian" in llm.inner.calls[0][1]  # the model did see it...
+    assert reasons(report) == ["evidence not found in the user's messages"]  # ...but it isn't stored
+    assert [m.content for m in stored(session, "u1")] == ["Dislikes cilantro."]

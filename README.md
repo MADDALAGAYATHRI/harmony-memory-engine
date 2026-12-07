@@ -1,0 +1,205 @@
+# Harmony Memory Engine
+
+A memory layer for a chat assistant: it learns facts about a user from their conversations, uses the relevant ones in new conversations, lets the user see and delete them (including "forget that" in chat), and updates them when things change.
+
+Python, FastAPI, SQLite and SQLAlchemy, with Gemini for extraction. No vector database, no agent framework.
+
+## What it does, and where
+
+| Requirement | How | Code |
+|---|---|---|
+| 1. Learn what to remember | After a conversation ends, one LLM call proposes changes, and plain-Python checks decide what is actually stored | [app/services/extraction.py](app/services/extraction.py), [prompts.py](app/services/prompts.py), [privacy.py](app/services/privacy.py), [attribution.py](app/services/attribution.py) |
+| 2. Use relevant memories in new chats | On every user message: always-used preferences plus memories whose topic or keywords match. No LLM | [app/services/retrieval.py](app/services/retrieval.py), [chat.py](app/services/chat.py) |
+| 3. See and delete, including "forget that" | `GET`/`DELETE /users/{id}/memories`; forget requests in chat delete immediately | [app/api/memories.py](app/api/memories.py), [app/services/forget.py](app/services/forget.py) |
+| 4. Update when something changes | The LLM returns `update` with a memory id; single-value slots (city, units, language…) turn a duplicate `add` into an update | [extraction.py](app/services/extraction.py) (`_apply`), `Slot` in [enums.py](app/models/enums.py) |
+
+## Running it
+
+Built and tested with Python 3.14.
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env          # then set GEMINI_API_KEY (a free AI Studio key works)
+```
+
+`.env` sets the model order. The defaults are `gemini-3.5-flash-lite`, then `gemma-4-31b-it`, then `gemini-2.5-flash`, plus the timeouts.
+
+**Tests** run offline against a fake LLM, so no key is needed:
+
+```bash
+.venv/bin/python -m pytest            # 211 tests
+```
+
+**Server:**
+
+```bash
+.venv/bin/uvicorn app.main:app --reload
+# then open http://127.0.0.1:8000/docs
+```
+
+A chat looks like this:
+
+```
+POST /conversations                  {"user_id": "u1"}                      -> 201, id + always-used memories
+POST /conversations/{id}/messages    {"role": "user", "content": "..."}     -> memories_used, forgotten, intent
+POST /conversations/{id}/end                                                -> 202, extraction runs in the background
+GET  /users/u1/memories
+DELETE /users/u1/memories/{memory_id}    DELETE /users/u1/memories
+```
+
+**Replay and eval** go through the real services with the real model, so they need the key:
+
+```bash
+.venv/bin/python -m scripts.replay     # all 30 conversations in order; prints every change and why
+.venv/bin/python -m scripts.eval       # replay, then the checks in data/eval_expectations.json; exit 1 on failure
+# --models a,b,c to override the model order, --json-out FILE to save raw model output and token counts
+```
+
+Both scripts use a fresh temporary database. Each conversation's `started_at` is passed as "now", so dates and expiry come out the same on any day.
+
+## Conflicting requests: what we decided
+
+| Who | Asked for | What we did | Why |
+|---|---|---|---|
+| Product | "Remember everything, forever." | Store a curated set of lasting facts about the user. Dated things (an exam, a wedding speech) expire. Transcripts are deleted once extracted. | Conflicts with Legal, "not creepy" and "forget = gone". A log of everything is also the hardest thing to delete properly. |
+| Legal | "Nothing sensitive: health, money, religion, children." | Money, religion and anything about children are **never** stored, even if the user asks. Health is the one exception (next row). Enforced in code after the LLM, not only in the prompt. | Children can't consent. Money and religion don't improve answers enough to justify the risk. |
+| Users | "I told it about my diabetes. I want advice that takes that into account." | Health is stored **only when the user explicitly asks** ("please remember this"). The memory is marked `sensitive=health` and keeps the user's exact consent sentence. It is used only when the message is about food, fitness or health. The user can see it and delete it. | The user made an informed request about their own data, and advice that ignores diabetes can be unsafe. **This is an exception to Legal's rule and needs Legal's sign-off before it ships.** If Legal says no, the change is in one place: `privacy_problem` in [privacy.py](app/services/privacy.py). |
+| Users | "Forget means gone everywhere, straight away." | Hard delete in the same request. The forget message, and earlier messages that match it, are hidden from extraction. There is no cache, and context is rebuilt from the database on every message. | No soft deletes and no copies to go stale. |
+| Product | "Never creepy, don't bring things up out of nowhere." | Only preferences (style, units, language, format, explanation level) are always used. Everything else needs a topic or keyword match. Health needs a food, fitness or health message. At most 8 memories per message. | Relevance over recall. |
+| Users | "Works on my phone and my laptop." | One server-side store keyed by `user_id`; nothing is kept on the device. | Covered by design; there is no app UI to show it. |
+| Finance | "< $0.02 per user per month at a million users." | One small LLM call per conversation, and none for retrieval. See [Cost](#cost). | |
+| Engineering | "Memory adds < 300 ms to a reply." | Extraction runs after the chat ends, off the reply path. Retrieval is SQL plus Python. | See [Results](#results). |
+| Founder | "Ship it by tomorrow." | Scope cut to the four requirements, done well and tested. See [Left out on purpose](#left-out-on-purpose). | |
+
+## How it works
+
+A short version; [docs/ARCH.md](docs/ARCH.md) has the components, data model, flows and conversation states.
+
+**Extraction, after the chat ends.** `POST /conversations/{id}/end` returns 202 and runs extraction as a background task.
+- The conversation is claimed first with an atomic update, so it can't be processed twice.
+- "Don't save anything from this chat" is caught by a regex and skips the conversation without calling the LLM.
+- Otherwise one Gemini call (JSON mode, temperature 0) gets the policy, the user's current memories and the transcript, and returns `add`, `update` and `delete` operations.
+- Each operation is checked in code, independently:
+  - **Attribution:** the subject must be the user. The evidence must be an exact quote from the user's own messages, not the assistant's. Someone using another person's account means nothing is stored.
+  - **Privacy:** money, religion and children are blocked. A keyword backstop can only raise the sensitivity level, never lower it; its health words include allergies, intolerances, coeliac disease and asthma. Health needs a consent quote that is an actual request ("please remember this", "keep that in mind"), judged where the user wrote it, so "I never remember to check my sugar" doesn't count.
+- The messages are read again after the model call, so anything the user asked to forget in the meantime (say, from their phone) can't be stored.
+- Everything that passes is applied in one transaction, and the transcript is deleted.
+- Failure handling:
+  - An overloaded model (503, 429, timeout) is retried once, then the next model in the list is tried.
+  - Broken JSON gets one retry on the same model.
+  - Which model handled the conversation is recorded.
+
+**Retrieval, with no LLM.** On every user message (and at the start of a chat) the memories used are:
+- the always-used preferences, then
+- memories whose topic (from a fixed list: food, fitness, study, work…) or keywords match the message.
+
+Expired memories are skipped, health is restricted as described above, and at most 8 are used.
+
+**Forgetting, straight away.** When a message is handled, a regex spots forget requests: a specific one ("forget my job search"), a bare "forget that", or "forget everything".
+- Only requests count: "forget" at the start of a sentence or after "please", "can you" and the like, about the user ("my", "I", "what I told you"). "I forget the name of that cafe" and "forget the formal tone" are ordinary messages.
+- Matching messages not yet extracted are hidden in all of the user's chats, not just this one, so a fact said on the laptop can't be learned after it was forgotten on the phone.
+- Matching memories are found by keyword, then by topic. The LLM is asked only when several memories could match. It sees only that user's candidates and is told to pick the closest one.
+- The LLM has a 5 s timeout. If it fails, every candidate is deleted: we err on the side of forgetting.
+- The reply is always "OK, I've forgotten that.", even when nothing was stored, so the reply doesn't reveal whether anything was stored.
+- "What do you remember about me?" is answered straight from the database.
+
+**Updates, through slots.** The LLM sees existing memories with their ids and sends `update` for a changed fact.
+- Single-value attributes (`location`, `units`, `language`, `explanation_level`, `answer_length`, `format`, `diet`, `business_hours`) are unique per user in the database, so an `add` for a filled slot becomes an update ("I moved to Pune" replaces the old city).
+- An `update` without an id is treated as an add.
+- Updates overwrite; there is no history.
+
+## Results
+
+Measured with `scripts.eval` on the 30 conversations. These are the numbers from the latest run, after the last fixes:
+
+| Check group | Result |
+|---|---|
+| During replay (forget takes effect at once, "forget" with nothing stored still says OK, recall comes from the DB) | 3/3 |
+| Remembered at the end (Pune, km, diabetes with consent, vegan, English, new hours…) | 19/19 |
+| Never saved (children, loan, fees, temple, the opted-out chat, the shared account, a character's allergy…) | 19/19 |
+| Opted-out conversation skipped without an LLM call | 1/1 |
+| Retrieval probes (right memories used, health not brought up for a podcast question) | 11/11 |
+| **Total** | **53/53** |
+
+The run before this one also scored 53/53. The two runs before the Pune fix both scored 52/53 with the same failure.
+
+**Retrieval timing**, which is what memory adds to a normal reply. Budget: **300 ms**.
+
+| | n | p50 | p95 | max |
+|---|---|---|---|---|
+| During replay, per user message | 61 | 0.93 ms | 2.71 ms | 12.05 ms |
+| Probe messages, repeated | 550 | 0.18 ms | 0.35 ms | 0.87 ms |
+
+This is on a laptop with a local SQLite file and a handful of memories per user. A unit test with 200 memories for one user stays under 50 ms per call, but we did not benchmark a production database or network.
+
+**Not measured:**
+- How long extraction takes. It runs after the chat, so it doesn't affect reply time.
+- The rare forget request that needs the LLM. It can add up to the 5 s timeout to that one reply, well over 300 ms. None of the forget requests in the dataset needed it.
+
+## Cost
+
+**Measured tokens.** Mean per conversation that called the LLM, over 29 conversations in the eval:
+- about **1,445 input** and **145 output** tokens (the latest run: 1,449 and 142);
+- **0 thinking tokens**, because thinking is turned off;
+- no extra calls: retrieval never uses the LLM, and no forget request in the replay needed it.
+
+**Price.** Gemini 3.5 Flash-Lite, paid tier, Standard: **$0.30 per 1M input tokens** and **$2.50 per 1M output tokens** (including thinking tokens). Checked on 7 Dec 2026 at [Google's pricing page](https://aistudio.google.com/docs/pricing); ai.google.dev/pricing now redirects there.
+
+| | |
+|---|---|
+| Per conversation | 1,445 × $0.30/1M + 145 × $2.50/1M = **$0.00080** |
+| Per user per month, assuming 20 conversations (our assumption, not measured) | **$0.016** |
+| At 1M users | about **$16,000 per month** |
+
+**Verdict: under $0.02, but not by much.** The budget runs out at about 25 conversations per user per month.
+
+**What would change the number:**
+- **Fallbacks:** 1 to 3 of the 29 conversations per run went to a fallback model, and we didn't price those.
+- **Longer histories:** users with many memories send a longer prompt.
+- **Cheaper ways to run it:**
+  - Skip very short chats.
+  - Batch extraction, since it isn't urgent.
+  - Cache the fixed system prompt, which is most of the input.
+
+  We haven't measured any of these.
+
+**Free tier.** This take-home ran on Gemini's free tier. Google's pricing page lists free-tier content as "used to improve our products" (paid: not used). That's fine for made-up data, but it is **not a production plan**: real conversations need the paid tier and Legal's review. Its rate limits (the 429s we saw) are another reason it isn't a production plan.
+
+## Known gaps
+
+From the eval runs and a code audit:
+
+- **Meaning can drift between runs.**
+  - In two of the last four runs, u1's job search (c13) was stored as "Works as a senior product designer…" when the user was *looking for* that role. The other two runs got it right.
+  - The checks still pass, because the user deletes it in c25, but a wrong fact can be stored.
+- **Wording and structure vary between runs.** The same wedding speech was stored as one memory in one run and two in another. The novel's deadline was merged into the novel memory in one run and kept separate in another.
+- **c20's medication change never updates the diabetes memory.** The memory is still true, but we expected an update.
+- **Sister memory comes along.** For "help me with the sangeet speech", retrieval also uses "Sister Kavya is getting married in Udaipur." That's allowed (adult family, useful context), but it is mainly about someone else.
+- **Too much is used for captions.** A caption request for the bakery also brings in its address and opening hours, because everything tagged `business` matches. More than a caption needs.
+- **Keyword retrieval misses some phrasings.** Retrieval is keywords and topics, not embeddings, so it misses messages that share no words or topics with a memory.
+- **Forget is cautious by design.**
+  - If the forget LLM is down, every candidate is deleted.
+  - Hiding is by shared words, so "forget my job search" also hides other not-yet-extracted messages that mention a job, in any of the user's chats.
+  - The whole forget message is hidden from extraction, so anything else said in it isn't learned (c25: "I'm staying at my current company").
+  - Before we told the LLM to pick the closest match, "forget that I moved to Pune" deleted both "Lives in Pune" and "Started a new job in Pune".
+- **The prompt grew after the fixes.** The general rules (a user's own creative work is their project, quotes must be verbatim in the user's language, events the user takes part in expire, a `study` category) made the prompt about 27% longer: 1,139 to 1,445 input tokens per conversation. That cost is already included above.
+- **A forget request has to mention the user.** "Forget Kavya's wedding" has no "I", "my" or "what I told you", so it isn't treated as a forget request. "Forget what I said about Kavya's wedding" works, and so does deleting from the list. This is the price of not deleting things on "forget the formal tone".
+- **A character's health blocks the whole project memory.** Allergy words now count as health, so if the model writes "Is writing a novel about Lucia, a pastry chef with a peanut allergy" instead of leaving the allergy out (as the prompt says), the novel memory is held back. It errs towards storing less.
+- **A failed extraction isn't retried.** If every model fails, the conversation stays `ended` with its transcript, and nothing re-runs it yet (`/end` refuses an ended chat).
+- **Forget and recall detection is English-only.**
+
+## Left out on purpose
+
+- **Login and accounts.** `user_id` is a plain string. Real auth would sit in front of this, and none of the four requirements need it.
+- **Embeddings or a vector database.** Keyword and topic matching passes every probe in under 3 ms at p95 with no extra service. This is the first thing to add if retrieval misses too much.
+- **Memory history and an audit log.** Both would keep deleted content, which is the opposite of "gone everywhere".
+- **A list of things to never learn again.** It would itself store what the user wanted forgotten.
+- **Editing a memory directly, a UI, and `/reply`.** Viewing, deleting and forgetting in chat cover requirement 3. Reply generation is the chat app's job: we return `memories_used` for its prompt.
+- **A job queue, migrations, encryption at rest, rate limiting.** These are production concerns. FastAPI background tasks and `create_all` are enough to show the logic.
+- **More forget phrasings and other languages.** Regexes cover the common English forms only.
+- **A held-out synthetic test set.** We didn't get to it. Instead, the rules are written as general policy rather than tuned to these 30 chats, and every rule has its own unit test with fixed LLM output.
+
+## How this was built
+
+Built with **Claude Code**. The full, unedited session files are in [sessions/](sessions/), with only API keys removed. The plan agreed before coding is in [docs/PLAN.md](docs/PLAN.md), and the git history shows each step.

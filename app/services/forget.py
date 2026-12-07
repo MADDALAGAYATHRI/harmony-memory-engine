@@ -1,6 +1,10 @@
 """Forgetting in chat, done immediately when the user asks.
 
 Three kinds of request:
+Only requests count: "forget ..." at the start of a sentence or after "please",
+"can you" and the like, about the user ("my", "I", "what I told you"). "I forget
+the name of that cafe" or "forget the formal tone" are ordinary messages.
+
 - specific ("forget what I told you about my job search"): matching memories
   are hard-deleted at once. Matching is by keyword, then by topic; the LLM is
   asked only when several memories match and it isn't clear which one is meant.
@@ -9,8 +13,10 @@ Three kinds of request:
 - everything ("forget everything about me"): all of the user's memories go.
 
 In every case the forget message itself is hidden from extraction too, since
-it usually repeats the thing to forget. Matching earlier messages in the same
-conversation are hidden as well, because they haven't been extracted yet.
+it usually repeats the thing to forget. Matching messages that haven't been
+extracted yet are hidden as well, in this conversation and in the user's
+other ones (another device, or a chat that ended but is still being
+processed), so the fact can't be learned again from them.
 
 When the LLM isn't available or fails, we err on the side of forgetting and
 delete every candidate: deleting too much is recoverable (the user can say it
@@ -28,13 +34,14 @@ from sqlalchemy.orm import Session
 
 from app.db.repository import ConversationRepository, MemoryRepository
 from app.models import Memory, Message
-from app.models.enums import Role
 from app.services.llm import LLMClient, LLMError, TokenUsage, generate_json
+from app.services.phrasing import said_as_request
 from app.services.topics import CATEGORY_TOPICS, keywords, topics_of
 
 logger = logging.getLogger(__name__)
 
-# "forget ...", "stop remembering ..."; not "don't forget ..." or "I forgot ...".
+# "forget ...", "stop remembering ..."; not "don't forget ...", "I forgot ..." or
+# "I always forget ..." (said_as_request checks what comes before).
 _FORGET = re.compile(
     r"(?P<neg>\b(?:don'?t|do not|never|won'?t)\s+)?\b(?:forget|stop remembering)\b(?P<rest>[^.!?\n]*)",
     re.IGNORECASE,
@@ -63,6 +70,9 @@ _LEAD_IN = re.compile(
 )
 # Stop the subject at a clause break: "..., I'm staying at my current company".
 _CLAUSE_BREAK = re.compile(r"[,;:]|\s(?:because|since|as|but)\s", re.IGNORECASE)
+# A specific request must be about the user: "my job search", "that I moved",
+# "what I told you about ...". "Forget the formal tone" is an instruction.
+_ABOUT_THE_USER = re.compile(r"\b(?:i|i'm|i've|i'd|i'll|my|me|mine|myself)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -73,24 +83,30 @@ class ForgetRequest:
 
 def detect_forget(text: str) -> ForgetRequest | None:
     for match in _FORGET.finditer(text):
-        if match["neg"]:
-            continue  # "don't forget to ..." is the opposite
-        return _classify(match["rest"])
+        if match["neg"] or not said_as_request(text, match.start()):
+            continue  # "don't forget to ...", "I always forget ..."
+        if request := _classify(match["rest"]):
+            return request
     for match in _DELETE.finditer(text):
         rest = match["rest"]
-        if _DELETE_ABOUT_ME.search(rest):
-            return _classify(re.sub(r"\bfrom (?:your )?memory\b", "", rest, flags=re.IGNORECASE))
+        if _DELETE_ABOUT_ME.search(rest) and said_as_request(text, match.start()):
+            rest = re.sub(r"\bfrom (?:your )?memory\b", "", rest, flags=re.IGNORECASE)
+            if request := _classify(rest):
+                return request
     if _DONT_STORE.search(text):
         return ForgetRequest("bare")
     return None
 
 
-def _classify(rest: str) -> ForgetRequest:
+def _classify(rest: str) -> ForgetRequest | None:
     if _EVERYTHING.match(rest):
         return ForgetRequest("everything")
+    head = _CLAUSE_BREAK.split(rest, maxsplit=1)[0]
     target = _CLAUSE_BREAK.split(_LEAD_IN.sub("", rest, count=1), maxsplit=1)[0].strip()
     if not keywords(target):  # "forget that", "forget it", "forget this"
         return ForgetRequest("bare")
+    if not _ABOUT_THE_USER.search(head.replace("’", "'")):
+        return None  # "forget the formal tone": not about anything we remember
     return ForgetRequest("specific", target)
 
 
@@ -164,21 +180,22 @@ def forget(
     """Apply a forget request. Flushes; the caller commits."""
     conversations, memories = ConversationRepository(session), MemoryRepository(session)
     result = ForgetResult(request)
-    earlier = [
-        m for m in conversations.list_messages(message.conversation_id)
-        if m.role == Role.USER and m.id < message.id and not m.redacted
+    # The user's messages not extracted yet, in every conversation of theirs.
+    pending = [m for m in conversations.unextracted_user_messages(user_id) if m.id != message.id]
+    earlier_here = [
+        m for m in pending if m.conversation_id == message.conversation_id and m.id < message.id
     ]
 
     to_hide: list[Message] = [message]
     to_delete: list[Memory] = []
     if request.kind == "bare":
-        to_hide += earlier[-1:]
+        to_hide += earlier_here[-1:]  # "that" can only mean the message just before
     elif request.kind == "everything":
-        to_hide += earlier
+        to_hide += pending
         to_delete = memories.list_for_user(user_id)
     else:
         words = keywords(request.target)
-        to_hide += [m for m in earlier if words & keywords(m.content)]
+        to_hide += [m for m in pending if words & keywords(m.content)]
         found, ambiguous = candidates(request.target, memories.list_for_user(user_id, now=now))
         to_delete = found
         if ambiguous and llm is not None:
