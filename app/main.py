@@ -12,6 +12,7 @@ from app.api.conversations import router as conversations_router
 from app.api.health import router as health_router
 from app.api.memories import router as memories_router
 from app.core.config import Settings, get_settings
+from app.db.repository import ConversationRepository
 from app.db.session import init_db, make_engine, make_session_factory
 from app.services.llm import LLMClient, LLMError, get_forget_llm, get_llm
 
@@ -49,13 +50,19 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         # The engine is created at startup, not import, so importing has no side effects.
         engine = make_engine(settings.database_url)
+        session_factory = make_session_factory(engine)
         try:
             init_db(engine)
+            # Extraction runs inside this process, so nothing can still be
+            # processing at startup: release claims left by a stop mid-run.
+            with session_factory() as session:
+                if released := ConversationRepository(session).release_stale_claims():
+                    logger.warning("Reset %d conversation(s) stuck in processing to ended", released)
         except SQLAlchemyError:
             # Start anyway; /health reports the database as unavailable.
             pass
         app.state.engine = engine
-        app.state.session_factory = make_session_factory(engine)
+        app.state.session_factory = session_factory
         app.state.clock = clock
         app.state.llm, app.state.forget_llm = llm, forget_llm or llm
         if llm is None:

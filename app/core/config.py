@@ -1,9 +1,16 @@
 """Application settings, read from environment variables or a local .env file."""
 
 from functools import lru_cache
+from pathlib import Path
 
-from pydantic import AliasChoices, Field, SecretStr
+from pydantic import AliasChoices, Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# The project folder: a relative SQLite path is taken from here, not from
+# wherever the server happens to be started.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_SQLITE = "sqlite:///"
 
 
 class Settings(BaseSettings):
@@ -29,6 +36,17 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("GEMINI_API_KEY", "HARMONY_LLM_API_KEY"),
     )
+
+    @field_validator("database_url")
+    @classmethod
+    def _anchor_sqlite_path(cls, url: str) -> str:
+        """sqlite:///./harmony.db -> sqlite:////<project folder>/harmony.db."""
+        if not url.startswith(_SQLITE):
+            return url
+        path = url[len(_SQLITE):]
+        if path in ("", ":memory:") or path.startswith("file:") or Path(path).is_absolute():
+            return url
+        return _SQLITE + str((PROJECT_ROOT / path).resolve())
 
     @property
     def llm_models(self) -> list[str]:

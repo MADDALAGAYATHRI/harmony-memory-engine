@@ -115,6 +115,21 @@ class ConversationRepository:
         )
         return list(self.session.scalars(stmt))
 
+    def release_stale_claims(self) -> int:
+        """Put conversations left in `processing` back to `ended`.
+
+        Called when the server starts: a run that was in progress when the
+        process stopped can't still be running, and its claim would otherwise
+        block that conversation forever. Committed at once.
+        """
+        result = self.session.execute(
+            update(Conversation)
+            .where(Conversation.status == ConversationStatus.PROCESSING)
+            .values(status=ConversationStatus.ENDED)
+        )
+        self.session.commit()
+        return result.rowcount
+
     def delete_messages(self, conversation_id: str) -> int:
         result = self.session.execute(
             delete(Message).where(Message.conversation_id == conversation_id)

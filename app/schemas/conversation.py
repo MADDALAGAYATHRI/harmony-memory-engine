@@ -6,10 +6,12 @@ from app.models.enums import ConversationStatus, Role
 
 
 class ConversationCreate(BaseModel):
+    # Unknown fields are refused: in particular a caller can't pick the
+    # conversation id. The server makes a random one, which nobody can guess.
+    model_config = ConfigDict(extra="forbid")
+
     user_id: str = Field(min_length=1, max_length=64)
-    # Optional so replay can keep the dataset's ids (c01, ...) and timestamps.
-    conversation_id: str | None = Field(default=None, min_length=1, max_length=64)
-    started_at: AwareDatetime | None = None
+    started_at: AwareDatetime | None = None  # defaults to now
 
 
 class MessageCreate(BaseModel):

@@ -66,7 +66,9 @@ All timestamps go through a `UTCDateTime` column type that rejects naive datetim
 
 ## Request flows
 
-**Start a chat** (`POST /conversations`): creates the conversation and returns the always-used memories (style, units, language, format, explanation level) for the assistant's system prompt.
+**Start a chat** (`POST /conversations`): creates the conversation with a random id made by the server (a caller can't choose one), and returns the always-used memories (style, units, language, format, explanation level) for the assistant's system prompt.
+
+**Who may use a conversation.** Every `/conversations/{id}` endpoint takes `?user_id=` and answers only to the conversation's own user. Anyone else gets the same 404 as for a missing chat, so a conversation id alone gives no access. There is no login, though: the API trusts the `user_id` it is sent (see the README's warning).
 
 **A user message** (`POST /conversations/{id}/messages`):
 
@@ -87,6 +89,8 @@ Retrieval runs after any forget in the same request, so a memory deleted by that
 **End a chat** (`POST /conversations/{id}/end`): marks the conversation ended, returns 202, and runs extraction as a FastAPI background task with its own database session.
 
 **See and delete** (`GET`/`DELETE /users/{uid}/memories[/{mid}]`): every query is filtered by the user in the path. Another user's memory id gives the same 404 as a missing one.
+
+**Startup.** The app creates any missing tables, then puts conversations left in `processing` (the server stopped mid-extraction) back to `ended`. A relative SQLite path in the settings is resolved from the project folder, so the same `harmony.db` is used wherever the server is started.
 
 ## Extraction pipeline
 
@@ -134,6 +138,7 @@ stateDiagram-v2
     processing --> processed: applied, transcript deleted
     processing --> skipped: user opted out, transcript deleted
     processing --> ended: LLM failed or error (transcript kept)
+    processing --> ended: server restarted mid-run (transcript kept)
 ```
 
 A conversation that falls back to `ended` keeps its transcript. Nothing retries it yet (see the README's known gaps). While a conversation is `open`, `ended` or `processing`, its user messages count as unextracted, so a forget in any of the user's chats can hide them.
@@ -198,7 +203,7 @@ Not built; listed so the gaps are clear.
 | Area | What it would take |
 |---|---|
 | Database | Postgres instead of SQLite. The repository layer is the only code that touches SQL. |
-| Background work | A job queue with retries in place of `BackgroundTasks`. That also fixes conversations stuck in `ended`. |
+| Background work | A job queue with retries in place of `BackgroundTasks`. That also re-runs conversations left in `ended`, and makes the startup reset safe with several server processes. |
 | Auth | Real accounts in front of `user_id`. |
 | Retrieval | Embeddings next to the keyword score, if keyword misses turn out to matter. |
 | Schema changes | Migrations; today tables are made with `create_all`. |

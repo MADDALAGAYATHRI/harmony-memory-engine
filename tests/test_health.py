@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 
@@ -37,3 +38,27 @@ def test_sqlite_session_round_trip_with_foreign_keys(tmp_path):
         assert session.execute(text("SELECT 1")).scalar() == 1
         assert session.execute(text("PRAGMA foreign_keys")).scalar() == 1
     engine.dispose()
+
+
+# --- where the database lives ----------------------------------------------------------------
+
+
+def test_a_relative_database_path_is_taken_from_the_project_folder(tmp_path, monkeypatch):
+    from app.core.config import PROJECT_ROOT
+
+    expected = f"sqlite:///{PROJECT_ROOT / 'harmony.db'}"
+    assert Settings(_env_file=None).database_url == expected  # the default
+    assert Settings(_env_file=None, database_url="sqlite:///./harmony.db").database_url == expected
+    monkeypatch.chdir(tmp_path)  # started from another folder: still the same file
+    assert Settings(_env_file=None, database_url="sqlite:///./harmony.db").database_url == expected
+    assert Settings(_env_file=None, database_url="sqlite:///data/x.db").database_url == \
+        f"sqlite:///{PROJECT_ROOT / 'data' / 'x.db'}"
+
+
+@pytest.mark.parametrize("url", [
+    "sqlite:////var/lib/harmony/harmony.db",  # absolute
+    "sqlite:///:memory:",
+    "postgresql://user@db/harmony",
+])
+def test_other_database_urls_are_left_alone(url):
+    assert Settings(_env_file=None, database_url=url).database_url == url

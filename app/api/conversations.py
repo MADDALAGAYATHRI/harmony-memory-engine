@@ -4,7 +4,6 @@ import logging
 from datetime import datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.api.deps import get_conversation, get_forget_llm, get_llm, get_now
@@ -36,13 +35,8 @@ def start_conversation(
     now: datetime = Depends(get_now),
 ) -> ConversationStarted:
     started_at = body.started_at or now
-    try:
-        conversation = ConversationRepository(session).create(
-            body.user_id, started_at, body.conversation_id
-        )
-        session.commit()
-    except IntegrityError:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Conversation id already exists") from None
+    conversation = ConversationRepository(session).create(body.user_id, started_at)
+    session.commit()
     memories = retrieve(session, body.user_id, None, started_at)
     return ConversationStarted(
         conversation=ConversationOut.model_validate(conversation),

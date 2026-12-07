@@ -4,6 +4,8 @@ A memory layer for a chat assistant: it learns facts about a user from their con
 
 Python, FastAPI, SQLite and SQLAlchemy, with Gemini for extraction. No vector database, no agent framework.
 
+> **⚠️ No login.** There is no authentication: the API trusts the `user_id` the caller sends. Data is kept apart *between* user ids (every memory query is filtered by user, and a conversation answers only to its own user), but anyone who can call the API can act as any user id. A real deployment needs auth in front of this before anything else.
+
 ## What it does, and where
 
 | Requirement | How | Code |
@@ -28,7 +30,7 @@ cp .env.example .env          # then set GEMINI_API_KEY (a free AI Studio key wo
 **Tests** run offline against a fake LLM, so no key is needed:
 
 ```bash
-.venv/bin/python -m pytest            # 211 tests
+.venv/bin/python -m pytest            # 218 tests
 ```
 
 **Server:**
@@ -38,12 +40,15 @@ cp .env.example .env          # then set GEMINI_API_KEY (a free AI Studio key wo
 # then open http://127.0.0.1:8000/docs
 ```
 
-A chat looks like this:
+Memories are kept in `harmony.db` in the project folder, whichever folder the server is started from, so they persist across restarts.
+
+A chat looks like this. The server makes the conversation id (random, not guessable), and the conversation endpoints answer only to the conversation's own `user_id`:
 
 ```
-POST /conversations                  {"user_id": "u1"}                      -> 201, id + always-used memories
-POST /conversations/{id}/messages    {"role": "user", "content": "..."}     -> memories_used, forgotten, intent
-POST /conversations/{id}/end                                                -> 202, extraction runs in the background
+POST /conversations                              {"user_id": "u1"}                   -> 201, id + always-used memories
+POST /conversations/{id}/messages?user_id=u1     {"role": "user", "content": "..."}  -> intent, reply, memories_used, forgotten
+POST /conversations/{id}/end?user_id=u1                                              -> 202, extraction runs in the background
+GET  /conversations/{id}?user_id=u1                                                  -> status, and which model extracted it
 GET  /users/u1/memories
 DELETE /users/u1/memories/{memory_id}    DELETE /users/u1/memories
 ```
@@ -90,7 +95,7 @@ A short version; [docs/ARCH.md](docs/ARCH.md) has the components, data model, fl
   - Broken JSON gets one retry on the same model.
   - Which model handled the conversation is recorded.
 
-**Retrieval, with no LLM.** On every user message (and at the start of a chat) the memories used are:
+**Retrieval, with no LLM.** At the start of a chat, only the always-used preferences are returned. On every user message the memories used are:
 - the always-used preferences, then
 - memories whose topic (from a fixed list: food, fitness, study, work…) or keywords match the message.
 
@@ -122,14 +127,14 @@ Measured with `scripts.eval` on the 30 conversations. These are the numbers from
 | Retrieval probes (right memories used, health not brought up for a podcast question) | 11/11 |
 | **Total** | **53/53** |
 
-The run before this one also scored 53/53. The two runs before the Pune fix both scored 52/53 with the same failure.
+The two runs before this one also scored 53/53. The two runs before the Pune fix both scored 52/53 with the same failure.
 
 **Retrieval timing**, which is what memory adds to a normal reply. Budget: **300 ms**.
 
 | | n | p50 | p95 | max |
 |---|---|---|---|---|
-| During replay, per user message | 61 | 0.93 ms | 2.71 ms | 12.05 ms |
-| Probe messages, repeated | 550 | 0.18 ms | 0.35 ms | 0.87 ms |
+| During replay, per user message | 61 | 0.82 ms | 2.15 ms | 3.06 ms |
+| Probe messages, repeated | 550 | 0.16 ms | 0.28 ms | 0.83 ms |
 
 This is on a laptop with a local SQLite file and a handful of memories per user. A unit test with 200 memories for one user stays under 50 ms per call, but we did not benchmark a production database or network.
 
@@ -140,8 +145,8 @@ This is on a laptop with a local SQLite file and a handful of memories per user.
 ## Cost
 
 **Measured tokens.** Mean per conversation that called the LLM, over 29 conversations in the eval:
-- about **1,445 input** and **145 output** tokens (the latest run: 1,449 and 142);
-- **0 thinking tokens**, because thinking is turned off;
+- about **1,445 input** and **145 output** tokens (the latest run: 1,447 and 143);
+- **0 thinking tokens**: thinking is turned off, or set to the lowest level where a model won't turn it off, and none was used;
 - no extra calls: retrieval never uses the LLM, and no forget request in the replay needed it.
 
 **Price.** Gemini 3.5 Flash-Lite, paid tier, Standard: **$0.30 per 1M input tokens** and **$2.50 per 1M output tokens** (including thinking tokens). Checked on 7 Dec 2026 at [Google's pricing page](https://aistudio.google.com/docs/pricing); ai.google.dev/pricing now redirects there.
@@ -171,11 +176,11 @@ This is on a laptop with a local SQLite file and a handful of memories per user.
 From the eval runs and a code audit:
 
 - **Meaning can drift between runs.**
-  - In two of the last four runs, u1's job search (c13) was stored as "Works as a senior product designer…" when the user was *looking for* that role. The other two runs got it right.
+  - In two of the last five runs, u1's job search (c13) was stored as "Works as a senior product designer…" when the user was *looking for* that role. The other three runs got it right.
   - The checks still pass, because the user deletes it in c25, but a wrong fact can be stored.
 - **Wording and structure vary between runs.** The same wedding speech was stored as one memory in one run and two in another. The novel's deadline was merged into the novel memory in one run and kept separate in another.
 - **c20's medication change never updates the diabetes memory.** The memory is still true, but we expected an update.
-- **Sister memory comes along.** For "help me with the sangeet speech", retrieval also uses "Sister Kavya is getting married in Udaipur." That's allowed (adult family, useful context), but it is mainly about someone else.
+- **Sister memory comes along.** In one run, the model also stored "Sister Kavya is getting married in Udaipur.", and retrieval used it for "help me with the sangeet speech". That's allowed (adult family, useful context), but it is mainly about someone else.
 - **Too much is used for captions.** A caption request for the bakery also brings in its address and opening hours, because everything tagged `business` matches. More than a caption needs.
 - **Keyword retrieval misses some phrasings.** Retrieval is keywords and topics, not embeddings, so it misses messages that share no words or topics with a memory.
 - **Forget is cautious by design.**
@@ -186,19 +191,23 @@ From the eval runs and a code audit:
 - **The prompt grew after the fixes.** The general rules (a user's own creative work is their project, quotes must be verbatim in the user's language, events the user takes part in expire, a `study` category) made the prompt about 27% longer: 1,139 to 1,445 input tokens per conversation. That cost is already included above.
 - **A forget request has to mention the user.** "Forget Kavya's wedding" has no "I", "my" or "what I told you", so it isn't treated as a forget request. "Forget what I said about Kavya's wedding" works, and so does deleting from the list. This is the price of not deleting things on "forget the formal tone".
 - **A character's health blocks the whole project memory.** Allergy words now count as health, so if the model writes "Is writing a novel about Lucia, a pastry chef with a peanut allergy" instead of leaving the allergy out (as the prompt says), the novel memory is held back. It errs towards storing less.
-- **A failed extraction isn't retried.** If every model fails, the conversation stays `ended` with its transcript, and nothing re-runs it yet (`/end` refuses an ended chat).
+- **A failed extraction isn't retried.** If every model fails, the conversation stays `ended` with its transcript, and nothing re-runs it yet (`/end` refuses an ended chat). If the server stops mid-extraction, the conversation is put back to `ended` at the next start, with the same result.
+- **One server process only.** That reset at startup assumes no other process is extracting at the same moment; with several workers it could release a run that is still going.
+- **No migrations.** Tables are made with `create_all`, which never changes an existing table. A `harmony.db` from an older version of this code (before `utc_offset_minutes` and `extraction_model` were added) has to be deleted.
+- **SQLite under load.** Without WAL mode, a write waits up to 5 s for another one and then fails with "database is locked" (a 500 error). The transaction rolls back, so data isn't damaged, but the request fails.
+- **Memory ids count up across all users.** An id reveals roughly how many memories exist in total, though nothing about their content.
 - **Forget and recall detection is English-only.**
 
 ## Left out on purpose
 
-- **Login and accounts.** `user_id` is a plain string. Real auth would sit in front of this, and none of the four requirements need it.
+- **Login and accounts.** See the [No login](#harmony-memory-engine) warning at the top. `user_id` is a plain string; none of the four requirements need auth to be shown working.
 - **Embeddings or a vector database.** Keyword and topic matching passes every probe in under 3 ms at p95 with no extra service. This is the first thing to add if retrieval misses too much.
 - **Memory history and an audit log.** Both would keep deleted content, which is the opposite of "gone everywhere".
 - **A list of things to never learn again.** It would itself store what the user wanted forgotten.
 - **Editing a memory directly, a UI, and `/reply`.** Viewing, deleting and forgetting in chat cover requirement 3. Reply generation is the chat app's job: we return `memories_used` for its prompt.
 - **A job queue, migrations, encryption at rest, rate limiting.** These are production concerns. FastAPI background tasks and `create_all` are enough to show the logic.
 - **More forget phrasings and other languages.** Regexes cover the common English forms only.
-- **A held-out synthetic test set.** We didn't get to it. Instead, the rules are written as general policy rather than tuned to these 30 chats, and every rule has its own unit test with fixed LLM output.
+- **A held-out synthetic test set.** We didn't get to it. Instead, the rules are written as general policy rather than tuned to these 30 chats, and each rule has unit tests with fixed LLM output.
 
 ## How this was built
 
