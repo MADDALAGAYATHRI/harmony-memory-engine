@@ -312,6 +312,38 @@ def test_add_for_a_filled_slot_becomes_an_update(session):
     assert units.updated_at == datetime(2026, 11, 18, 7, 0, tzinfo=CDT)
 
 
+C19 = ("c19", "u1", datetime(2026, 11, 2, 8, 50, tzinfo=IST),
+       U("update: I moved to Pune last week! need recommendations for coworking spaces near Baner"))
+# Exactly what gemini-3.5-flash-lite sent for c19 in both eval runs.
+C19_UPDATE_WITHOUT_ID = {
+    "op": "update", "memory_id": None, "category": "location", "slot": "location",
+    "content": "Lives in Pune.", "topics": ["home"], "subject": "user", "sensitive": "none",
+    "evidence": "I moved to Pune last week!", "consent_quote": None, "expires_on": None,
+}
+
+
+def test_update_without_a_memory_id_is_treated_as_an_add(session):
+    make_conversation(session, *C19)
+
+    report = process_conversation(session, "c19", FakeLLM.returning([C19_UPDATE_WITHOUT_ID]))
+
+    [outcome] = report.applied
+    assert outcome.action == "add" and outcome.reason == "update without a memory id treated as add"
+    assert [m.content for m in stored(session, "u1")] == ["Lives in Pune."]
+
+
+def test_update_without_a_memory_id_still_replaces_a_filled_slot(session):
+    old = seed(session, "u1", "Lives in Bengaluru.", category=Category.LOCATION, slot=Slot.LOCATION)
+    make_conversation(session, *C19)
+
+    report = process_conversation(session, "c19", FakeLLM.returning([C19_UPDATE_WITHOUT_ID]))
+
+    [outcome] = report.applied
+    assert (outcome.action, outcome.memory_id) == ("update", old.id)
+    assert "matched by slot 'location'" in outcome.reason
+    assert [m.content for m in stored(session, "u1")] == ["Lives in Pune."]
+
+
 def test_update_and_delete_by_id_only_for_this_users_memories(session):
     job = seed(session, "u1", "Looking for senior product designer roles.", category=Category.WORK)
     city = seed(session, "u1", "Lives in Bengaluru.", category=Category.LOCATION)

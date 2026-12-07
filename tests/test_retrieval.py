@@ -110,3 +110,10 @@ def test_retrieval_is_fast(session, u1, u2):
         retrieve(session, "u1", "suggest a quick dinner for my trip", NOW)
     per_call_ms = (time.perf_counter() - start) * 1000 / 20
     assert per_call_ms < 50, per_call_ms  # budget is 300 ms; we're far under even with 200 memories
+
+
+def test_study_memories_are_used_for_study_questions(session):
+    exam = seed(session, "u3", "Has DBMS end-semester exams ending on 2 December.", Category.STUDY,
+                expires_at=datetime(2026, 12, 3, tzinfo=IST))
+    assert ids(retrieve(session, "u3", "Can you quiz me before my DBMS exam?", NOW)) == [exam.id]
+    assert retrieve(session, "u3", "suggest a dinner recipe", NOW) == []

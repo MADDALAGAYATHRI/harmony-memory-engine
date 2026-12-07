@@ -62,6 +62,7 @@ CATEGORY_TOPICS: dict[str, Topic] = {
     Category.DIET: Topic.FOOD,
     Category.HEALTH: Topic.HEALTH,
     Category.WORK: Topic.WORK,
+    Category.STUDY: Topic.STUDY,
     Category.FAMILY: Topic.FAMILY,
     Category.BUSINESS: Topic.BUSINESS,
     Category.LOCATION: Topic.HOME,

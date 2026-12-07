@@ -33,6 +33,7 @@ class Category(StrEnum):
     LOCATION = "location"
     WORK = "work"
     PROJECT = "project"
+    STUDY = "study"  # courses, exams, deadlines for school or university
     FAMILY = "family"
     BUSINESS = "business"
     HEALTH = "health"

@@ -187,14 +187,23 @@ def _apply(
 
     target: Memory | None = None
     note = None
-    if op.op == "update":
-        target = memories.get(user_id, op.memory_id) if op.memory_id is not None else None
+    if op.op == "update" and op.memory_id is None:
+        # "I moved to Pune" reads like an update even when nothing was stored
+        # before. With no id there's nothing to update: treat it as an add
+        # (which still becomes an update below if its slot is already filled).
+        note = "update without a memory id treated as add"
+    elif op.op == "update":
+        target = memories.get(user_id, op.memory_id)
         if target is None:
             return blocked("update of an unknown memory id", op)
-    elif op.slot is not None:
+    if target is None and op.slot is not None:
         target = memories.get_by_slot(user_id, op.slot)
         if target is not None:
-            note = f"add converted to update: slot '{op.slot}' already set"
+            note = (
+                f"add converted to update: slot '{op.slot}' already set"
+                if op.op == "add"
+                else f"update without a memory id matched by slot '{op.slot}'"
+            )
 
     if target is None and (dup := _duplicate(op.content, memories.list_for_user(user_id))):
         return blocked(f"duplicate of memory {dup.id}", op)
@@ -259,7 +268,7 @@ def _apply(
         )
     except ValidationError as exc:
         return blocked(f"invalid memory: {exc.errors()[0]['msg']}", op)
-    return OpOutcome(raw, "applied", "add", created.id, created.content)
+    return OpOutcome(raw, "applied", "add", created.id, created.content, note)
 
 
 def _duplicate(content: str, existing: Sequence[Memory]) -> Memory | None:
