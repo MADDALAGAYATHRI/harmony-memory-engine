@@ -552,3 +552,102 @@ def test_a_forget_that_arrives_while_the_model_is_working_still_wins(session):
     assert "I'm vegetarian" in llm.inner.calls[0][1]  # the model did see it...
     assert reasons(report) == ["evidence not found in the user's messages"]  # ...but it isn't stored
     assert [m.content for m in stored(session, "u1")] == ["Dislikes cilantro."]
+
+
+# --- which time is which -------------------------------------------------------------------------
+
+UTC = timezone.utc
+
+
+def test_a_run_keeps_the_end_time_that_end_saved(session):
+    make_conversation(session, *C01)
+    repo = ConversationRepository(session)
+    ended = C01_START + timedelta(minutes=12)
+    repo.set_status(repo.get("c01"), ConversationStatus.ENDED, ended_at=ended)  # as /end does
+    session.commit()
+
+    process_conversation(session, "c01", FakeLLM.returning([add("Is vegetarian.", "I'm vegetarian", "diet")]),
+                         now=C01_START + timedelta(minutes=13))
+
+    assert repo.get("c01").ended_at == ended
+
+
+def test_memories_get_the_time_they_were_written_but_dates_follow_the_chat(session):
+    # The chat is in India on 2 Oct; extraction runs later, on a UTC clock.
+    make_conversation(session, "cx", "u1", C01_START, U("Giving the sangeet speech at my sister's wedding on 12 Dec"))
+    written = datetime(2026, 10, 3, 1, 0, tzinfo=UTC)
+    llm = FakeLLM.returning([add("Is giving the sangeet speech at a wedding on 12 December.",
+                                 "Giving the sangeet speech at my sister's wedding on 12 Dec", "project",
+                                 expires_on="2026-12-12")])
+
+    process_conversation(session, "cx", llm, now=written)
+
+    [memory] = stored(session, "u1")
+    assert memory.created_at == memory.updated_at == written
+    # Still the end of 12 Dec in the user's timezone (IST), not in UTC.
+    assert memory.expires_at == datetime(2026, 12, 13, tzinfo=IST)
+    assert "Conversation date: 2026-10-02" in llm.calls[0][1]  # the chat's date, not the run's
+
+
+def test_an_update_gets_the_time_of_the_update(session):
+    make_conversation(session, *C01)
+    process_conversation(session, "c01", FakeLLM.returning([add("Is vegetarian.", "I'm vegetarian", "diet",
+                                                                slot="diet")]))
+    later_start = C01_START + timedelta(days=20)
+    make_conversation(session, "c18x", "u1", later_start, U("I went vegan last month"))
+    written = later_start + timedelta(hours=2)
+
+    process_conversation(session, "c18x", FakeLLM.returning([add("Is vegan.", "I went vegan", "diet", slot="diet")]),
+                         now=written)
+
+    [memory] = stored(session, "u1")
+    assert memory.content == "Is vegan."
+    assert memory.created_at == C01_START  # when it was first learned
+    assert memory.updated_at == written  # not later_start, when the second chat began
+
+
+def test_without_a_time_a_run_uses_the_chats_start_as_replay_needs(session):
+    make_conversation(session, *C01)
+    process_conversation(session, "c01", FakeLLM.returning([add("Is vegetarian.", "I'm vegetarian", "diet")]))
+
+    [memory] = stored(session, "u1")
+    assert memory.created_at == memory.updated_at == C01_START
+    assert ConversationRepository(session).get("c01").ended_at == C01_START
+
+
+# --- wanting is not having ---------------------------------------------------------------------------
+
+
+def test_a_job_the_user_is_looking_for_is_not_stored_as_the_job_they_have(session):
+    make_conversation(session, "cw", "u7", C01_START,
+                      U("I'm trying to get a nursing job at St Mary's. I have eight years of care home experience."))
+    llm = FakeLLM.returning([
+        add("Works as a nurse at St Mary's.", "I'm trying to get a nursing job at St Mary's", "work"),
+        add("Is trying to get a nursing job at St Mary's.", "I'm trying to get a nursing job at St Mary's", "work"),
+        add("Has eight years of care home experience.", "I have eight years of care home experience", "work"),
+    ])
+
+    report = process_conversation(session, "cw", llm)
+
+    assert reasons(report) == ["the user said they want this, not that they have it"]
+    assert [m.content for m in stored(session, "u7")] == [
+        "Is trying to get a nursing job at St Mary's.", "Has eight years of care home experience."]
+
+
+def test_a_city_the_user_wants_to_move_to_never_replaces_where_they_live(session):
+    MemoryRepository(session).add("u7", MemoryCreate(category=Category.LOCATION, slot=Slot.LOCATION,
+                                                     content="Lives in Porto."), now=C01_START)
+    make_conversation(session, "cm", "u7", C01_START, U("I'm thinking about moving to Lisbon next year"))
+    quote = "I'm thinking about moving to Lisbon next year"
+    llm = FakeLLM.returning([
+        # Stated as fact: held back, so the real city isn't overwritten.
+        add("Lives in Lisbon.", quote, "location", slot="location"),
+        # Worded as a wish but given the location slot: stored next to the city, not over it.
+        add("Is thinking about moving to Lisbon next year.", quote, "location", slot="location"),
+    ])
+
+    report = process_conversation(session, "cm", llm)
+
+    assert reasons(report) == ["the user said they want this, not that they have it"]
+    memories = {m.content: m.slot for m in stored(session, "u7")}
+    assert memories == {"Lives in Porto.": "location", "Is thinking about moving to Lisbon next year.": None}

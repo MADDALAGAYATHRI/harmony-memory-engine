@@ -12,8 +12,14 @@ Runs after the conversation ends, never while the user waits for a reply:
    single-value slot that is already filled becomes an update.
 5. The transcript is deleted, so nothing forgotten can survive in it.
 
-`now` defaults to the conversation's start time, never the real clock, so
-replaying the dataset gives the same result on any day.
+Two times are kept apart:
+- the conversation's own date (its start, in the user's timezone): dates in
+  the chat ("on 12 Dec") are read against it, so a replay gives the same
+  memories on any day;
+- `now`, when this run writes its changes: memories' created/updated times.
+  The live server passes the real time; replay passes started_at. It defaults
+  to the conversation's start, never the real clock.
+`ended_at` is set by /end and kept; a run only fills it in if it's missing.
 """
 
 import re
@@ -27,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from app.db.repository import ConversationRepository, MemoryRepository
 from app.models import Memory, Message
-from app.models.enums import ConversationStatus, Sensitivity
+from app.models.enums import ConversationStatus, Sensitivity, Slot
 from app.schemas.extraction import ExtractedOp, ExtractionOutput
 from app.schemas.memory import MemoryCreate, MemoryUpdate
 from app.services import attribution, privacy
@@ -95,12 +101,16 @@ def process_conversation(
         report.status = "busy"
         return report
 
-    now = now or conversation.local_started_at
+    as_of = conversation.local_started_at  # what dates said in the chat are read against
+    now = now or as_of  # when the changes are written
+    ended_at = conversation.ended_at or now  # /end's real time wins; replay has none
     messages = conversations.list_messages(conversation_id)
 
     # 1. Opt-out: no LLM call, nothing stored, transcript deleted.
     if detect_opt_out(messages):
-        conversations.set_status(conversation, ConversationStatus.SKIPPED, ended_at=now, opt_out=True)
+        conversations.set_status(
+            conversation, ConversationStatus.SKIPPED, ended_at=ended_at, opt_out=True
+        )
         conversations.delete_messages(conversation_id)
         session.commit()
         report.status, report.detail = "skipped", "user asked not to save this conversation"
@@ -113,12 +123,12 @@ def process_conversation(
         result = generate_json(
             llm,
             EXTRACTION_SYSTEM_PROMPT,
-            build_extraction_prompt(now, existing, messages),
+            build_extraction_prompt(as_of, existing, messages),
             parse=ExtractionOutput.model_validate_json,
         )
     except LLMError as exc:
         # Keep the transcript so extraction can be retried later.
-        conversations.set_status(conversation, ConversationStatus.ENDED, ended_at=now)
+        conversations.set_status(conversation, ConversationStatus.ENDED, ended_at=ended_at)
         session.commit()
         report.status, report.detail = "failed", str(exc)
         return report
@@ -140,17 +150,17 @@ def process_conversation(
                 )
                 continue
             report.outcomes.append(
-                _apply(raw, conversation.user_id, conversation_id, messages, memories, now)
+                _apply(raw, conversation.user_id, conversation_id, messages, memories, as_of, now)
             )
         # 5. Done: drop the transcript.
         conversation.extraction_model = result.model
-        conversations.set_status(conversation, ConversationStatus.PROCESSED, ended_at=now)
+        conversations.set_status(conversation, ConversationStatus.PROCESSED, ended_at=ended_at)
         conversations.delete_messages(conversation_id)
         session.commit()
     except Exception:
         session.rollback()
         # Release the claim so the conversation can be retried.
-        conversations.set_status(conversation, ConversationStatus.ENDED, ended_at=now)
+        conversations.set_status(conversation, ConversationStatus.ENDED, ended_at=ended_at)
         session.commit()
         raise
     return report
@@ -162,6 +172,7 @@ def _apply(
     conversation_id: str,
     messages: Sequence[Message],
     memories: MemoryRepository,
+    as_of: datetime,
     now: datetime,
 ) -> OpOutcome:
     def blocked(reason: str, op: ExtractedOp | None = None) -> OpOutcome:
@@ -190,6 +201,11 @@ def _apply(
         return blocked(problem, op)
     if problem := attribution.evidence_problem(op.evidence, messages):
         return blocked(problem, op)
+    if problem := attribution.wish_problem(op.content, op.evidence):
+        return blocked(problem, op)
+    if op.slot == Slot.LOCATION and attribution.is_wish(op.content):
+        # "Is thinking about moving to Lisbon" must not replace where they live now.
+        op = op.model_copy(update={"slot": None})
 
     target: Memory | None = None
     note = None
@@ -238,7 +254,7 @@ def _apply(
     expires_at = None
     if op.expires_on is not None:
         # The memory stays relevant until the end of that day, in the user's timezone.
-        expires_at = datetime.combine(op.expires_on + timedelta(days=1), time(0), tzinfo=now.tzinfo)
+        expires_at = datetime.combine(op.expires_on + timedelta(days=1), time(0), tzinfo=as_of.tzinfo)
         if expires_at <= now:
             return blocked("already in the past", op)
 

@@ -30,7 +30,7 @@ cp .env.example .env          # then set GEMINI_API_KEY (a free AI Studio key wo
 **Tests** run offline against a fake LLM, so no key is needed:
 
 ```bash
-.venv/bin/python -m pytest            # 218 tests
+.venv/bin/python -m pytest            # 249 tests
 ```
 
 **Server:**
@@ -87,6 +87,7 @@ A short version; [docs/ARCH.md](docs/ARCH.md) has the components, data model, fl
 - Otherwise one Gemini call (JSON mode, temperature 0) gets the policy, the user's current memories and the transcript, and returns `add`, `update` and `delete` operations.
 - Each operation is checked in code, independently:
   - **Attribution:** the subject must be the user. The evidence must be an exact quote from the user's own messages, not the assistant's. Someone using another person's account means nothing is stored.
+  - **Wanting is not having:** if the quote says the user wants, is looking for, is applying to or is thinking about something, a memory that states it as a present fact is held back. "I'm looking to buy a house in Bristol" can be stored as "Is looking to buy a house in Bristol", never as "Owns a house in Bristol". The prompt asks for this too, and says a wish never fills a slot; in code, a memory worded as a wish can't take the `location` slot, so "thinking about moving to Lisbon" never replaces the city the user lives in.
   - **Privacy:** money, religion and children are blocked. A keyword backstop can only raise the sensitivity level, never lower it; its health words include allergies, intolerances, coeliac disease and asthma. Health needs a consent quote that is an actual request ("please remember this", "keep that in mind"), judged where the user wrote it, so "I never remember to check my sugar" doesn't count.
 - The messages are read again after the model call, so anything the user asked to forget in the meantime (say, from their phone) can't be stored.
 - Everything that passes is applied in one transaction, and the transcript is deleted.
@@ -105,7 +106,7 @@ Expired memories are skipped, health is restricted as described above, and at mo
 - Only requests count: "forget" at the start of a sentence or after "please", "can you" and the like, about the user ("my", "I", "what I told you"). "I forget the name of that cafe" and "forget the formal tone" are ordinary messages.
 - Matching messages not yet extracted are hidden in all of the user's chats, not just this one, so a fact said on the laptop can't be learned after it was forgotten on the phone.
 - Matching memories are found by keyword, then by topic. The LLM is asked only when several memories could match. It sees only that user's candidates and is told to pick the closest one.
-- The LLM has a 5 s timeout. If it fails, every candidate is deleted: we err on the side of forgetting.
+- The LLM has a 5 s timeout. If it fails, or answers that none of the candidates match, every candidate is deleted: we err on the side of forgetting. The user is always told "OK, I've forgotten that.", so deleting nothing would make that untrue. The trade-off is over-deleting, and it can be large: when no memory shares a word with the request, the candidates are every memory on the same topic. So a request about something we never stored ("forget that I have an interview at Google") can delete all of the user's work memories, which they then have to tell us again. The response's `forgotten` list shows exactly what was deleted, so the chat app can show it to the user.
 - The reply is always "OK, I've forgotten that.", even when nothing was stored, so the reply doesn't reveal whether anything was stored.
 - "What do you remember about me?" is answered straight from the database.
 
@@ -127,40 +128,40 @@ Measured with `scripts.eval` on the 30 conversations. These are the numbers from
 | Retrieval probes (right memories used, health not brought up for a podcast question) | 11/11 |
 | **Total** | **53/53** |
 
-The two runs before this one also scored 53/53. The two runs before the Pune fix both scored 52/53 with the same failure.
+The six runs before this one also scored 53/53, and the two before the Pune fix 52/53. One of those 53/53 runs hid a miss: "forget my job search" deleted nothing, and the c25 checks didn't notice, because they looked for "job" or "roles" and the memory said "Works as a senior product designer". Since then the c25 check also looks for "product design" and requires at least one memory to be deleted, whatever its wording, and a forget model that picks none deletes every candidate (see Forgetting above).
 
 **Retrieval timing**, which is what memory adds to a normal reply. Budget: **300 ms**.
 
 | | n | p50 | p95 | max |
 |---|---|---|---|---|
-| During replay, per user message | 61 | 0.82 ms | 2.15 ms | 3.06 ms |
-| Probe messages, repeated | 550 | 0.16 ms | 0.28 ms | 0.83 ms |
+| During replay, per user message | 61 | 0.95 ms | 2.47 ms | 5.71 ms |
+| Probe messages, repeated | 550 | 0.16 ms | 0.37 ms | 0.85 ms |
 
 This is on a laptop with a local SQLite file and a handful of memories per user. A unit test with 200 memories for one user stays under 50 ms per call, but we did not benchmark a production database or network.
 
 **Not measured:**
 - How long extraction takes. It runs after the chat, so it doesn't affect reply time.
-- The rare forget request that needs the LLM. It can add up to the 5 s timeout to that one reply, well over 300 ms. None of the forget requests in the dataset needed it.
+- The rare forget request that needs the LLM. It can add up to the 5 s timeout to that one reply, well over 300 ms. It wasn't needed in the latest run; two earlier runs needed it once each (c25), and its time wasn't recorded.
 
 ## Cost
 
 **Measured tokens.** Mean per conversation that called the LLM, over 29 conversations in the eval:
-- about **1,445 input** and **145 output** tokens (the latest run: 1,447 and 143);
+- about **1,740 input** and **142 output** tokens (the last two runs: 1,741 and 142, then 1,736 and 141). Input was about 1,445 before the "wanting is not having" rule was added to the prompt;
 - **0 thinking tokens**: thinking is turned off, or set to the lowest level where a model won't turn it off, and none was used;
-- no extra calls: retrieval never uses the LLM, and no forget request in the replay needed it.
+- retrieval never uses the LLM. The forget LLM is rare: the latest run didn't need it, and two earlier runs needed it once each (c25). When it is used, its tokens are counted in that conversation's total.
 
 **Price.** Gemini 3.5 Flash-Lite, paid tier, Standard: **$0.30 per 1M input tokens** and **$2.50 per 1M output tokens** (including thinking tokens). Checked on 7 Dec 2026 at [Google's pricing page](https://aistudio.google.com/docs/pricing); ai.google.dev/pricing now redirects there.
 
 | | |
 |---|---|
-| Per conversation | 1,445 × $0.30/1M + 145 × $2.50/1M = **$0.00080** |
-| Per user per month, assuming 20 conversations (our assumption, not measured) | **$0.016** |
-| At 1M users | about **$16,000 per month** |
+| Per conversation | 1,740 × $0.30/1M + 142 × $2.50/1M = **$0.00088** |
+| Per user per month, assuming 20 conversations (our assumption, not measured) | **$0.018** |
+| At 1M users | about **$17,500 per month** |
 
-**Verdict: under $0.02, but not by much.** The budget runs out at about 25 conversations per user per month.
+**Verdict: under $0.02, but only just.** The budget runs out at about 22 conversations per user per month. The prompt is now the main cost: caching its fixed part, or trimming it, is the first thing to do if usage is higher than assumed.
 
 **What would change the number:**
-- **Fallbacks:** 1 to 3 of the 29 conversations per run went to a fallback model, and we didn't price those.
+- **Fallbacks:** 0 to 3 of the 29 conversations per run went to a fallback model, and we didn't price those.
 - **Longer histories:** users with many memories send a longer prompt.
 - **Cheaper ways to run it:**
   - Skip very short chats.
@@ -176,25 +177,30 @@ This is on a laptop with a local SQLite file and a handful of memories per user.
 From the eval runs and a code audit:
 
 - **Meaning can drift between runs.**
-  - In two of the last five runs, u1's job search (c13) was stored as "Works as a senior product designer…" when the user was *looking for* that role. The other three runs got it right.
-  - The checks still pass, because the user deletes it in c25, but a wrong fact can be stored.
+  - Before the "wanting is not having" rule, four of seven runs stored u1's job search (c13) as "Works as a senior product designer…" when the user was *looking for* that role.
+  - In the two runs since the rule, both stored it right: "Is looking for senior product designer roles." Two runs is a small sample, so it may still slip sometimes.
+  - The code check is a backstop with limits. It only fires when the model quotes the wanting sentence as its evidence; a model that quotes a different sentence gets past it. It didn't need to fire in either run. It can also hold back a true fact that was only implied: "I'm looking for vegetarian recipes" won't be stored as "Is a vegetarian."
+  - Other kinds of drift (a guess stored as a fact, a wrong date) have no such check.
 - **Wording and structure vary between runs.** The same wedding speech was stored as one memory in one run and two in another. The novel's deadline was merged into the novel memory in one run and kept separate in another.
 - **c20's medication change never updates the diabetes memory.** The memory is still true, but we expected an update.
 - **Sister memory comes along.** In one run, the model also stored "Sister Kavya is getting married in Udaipur.", and retrieval used it for "help me with the sangeet speech". That's allowed (adult family, useful context), but it is mainly about someone else.
 - **Too much is used for captions.** A caption request for the bakery also brings in its address and opening hours, because everything tagged `business` matches. More than a caption needs.
 - **Keyword retrieval misses some phrasings.** Retrieval is keywords and topics, not embeddings, so it misses messages that share no words or topics with a memory.
 - **Forget is cautious by design.**
-  - If the forget LLM is down, every candidate is deleted.
+  - If the forget LLM is down, or picks none of the candidates, every candidate is deleted. This can delete more than the user meant, up to every memory on that topic, even when the thing they named was never stored (see Forgetting above).
   - Hiding is by shared words, so "forget my job search" also hides other not-yet-extracted messages that mention a job, in any of the user's chats.
   - The whole forget message is hidden from extraction, so anything else said in it isn't learned (c25: "I'm staying at my current company").
   - Before we told the LLM to pick the closest match, "forget that I moved to Pune" deleted both "Lives in Pune" and "Started a new job in Pune".
-- **The prompt grew after the fixes.** The general rules (a user's own creative work is their project, quotes must be verbatim in the user's language, events the user takes part in expire, a `study` category) made the prompt about 27% longer: 1,139 to 1,445 input tokens per conversation. That cost is already included above.
+- **The prompt grew after the fixes.** The general rules (a user's own creative work is their project, quotes must be verbatim in the user's language, events the user takes part in expire, a `study` category) made the prompt about 27% longer: 1,139 to 1,445 input tokens per conversation. The "wanting is not having" rule added about 295 more, to about 1,740 (53% over the original). That cost is already included above.
 - **A forget request has to mention the user.** "Forget Kavya's wedding" has no "I", "my" or "what I told you", so it isn't treated as a forget request. "Forget what I said about Kavya's wedding" works, and so does deleting from the list. This is the price of not deleting things on "forget the formal tone".
 - **A character's health blocks the whole project memory.** Allergy words now count as health, so if the model writes "Is writing a novel about Lucia, a pastry chef with a peanut allergy" instead of leaving the allergy out (as the prompt says), the novel memory is held back. It errs towards storing less.
 - **A failed extraction isn't retried.** If every model fails, the conversation stays `ended` with its transcript, and nothing re-runs it yet (`/end` refuses an ended chat). If the server stops mid-extraction, the conversation is put back to `ended` at the next start, with the same result.
 - **One server process only.** That reset at startup assumes no other process is extracting at the same moment; with several workers it could release a run that is still going.
 - **No migrations.** Tables are made with `create_all`, which never changes an existing table. A `harmony.db` from an older version of this code (before `utc_offset_minutes` and `extraction_model` were added) has to be deleted.
 - **SQLite under load.** Without WAL mode, a write waits up to 5 s for another one and then fails with "database is locked" (a 500 error). The transaction rolls back, so data isn't damaged, but the request fails.
+- **Expiry uses UTC unless the client sends the user's timezone.** "Until 12 Dec" means the end of that day in the timezone of the conversation's `started_at`. A client that doesn't send `started_at` with the user's offset gets the end of the day in UTC.
+- **Dates are read against the day the chat started.** In a chat left open for days, "tomorrow" said on day three is resolved from day one.
+- **`source_conversation_id` means "where it was first learned".** When a later conversation updates a memory (Pune to Bangalore), the memory keeps the id of the conversation that first created it; only `updated_at` shows the change. Nothing records which conversation made the latest update.
 - **Memory ids count up across all users.** An id reveals roughly how many memories exist in total, though nothing about their content.
 - **Forget and recall detection is English-only.**
 

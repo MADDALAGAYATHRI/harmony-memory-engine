@@ -18,9 +18,11 @@ extracted yet are hidden as well, in this conversation and in the user's
 other ones (another device, or a chat that ended but is still being
 processed), so the fact can't be learned again from them.
 
-When the LLM isn't available or fails, we err on the side of forgetting and
-delete every candidate: deleting too much is recoverable (the user can say it
-again), keeping something they asked us to forget is not.
+When the LLM isn't available, fails, or picks none of the candidates, we err
+on the side of forgetting and delete every candidate. The user is always told
+"OK, I've forgotten that", so deleting nothing would make that untrue.
+Deleting too much is recoverable (the user can say it again); keeping
+something they asked us to forget is not.
 """
 
 import logging
@@ -165,6 +167,7 @@ class ForgetResult:
     deleted: list[tuple[int, str]] = field(default_factory=list)  # (memory id, content)
     redacted_message_ids: list[int] = field(default_factory=list)
     used_llm: bool = False
+    llm_chose_none: bool = False  # it did, so every candidate was deleted
     llm_error: str | None = None
     usage: TokenUsage = field(default_factory=TokenUsage)
 
@@ -200,8 +203,14 @@ def forget(
         to_delete = found
         if ambiguous and llm is not None:
             try:
-                to_delete, result.usage = choose_with_llm(llm, message.content, found)
+                chosen, result.usage = choose_with_llm(llm, message.content, found)
                 result.used_llm = True
+                if chosen:
+                    to_delete = chosen
+                else:
+                    # None of them, by its reading. But the user asked to forget
+                    # something and is told it's gone: delete every candidate.
+                    result.llm_chose_none = True
             except LLMError as exc:
                 result.llm_error = str(exc)  # keep every candidate: err on forgetting
 

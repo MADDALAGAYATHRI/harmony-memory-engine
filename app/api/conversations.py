@@ -1,6 +1,7 @@
 """Chat lifecycle: start, add messages, end. Routes stay thin; services do the work."""
 
 import logging
+from collections.abc import Callable
 from datetime import datetime
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
@@ -94,18 +95,29 @@ def end_conversation(
     _require_open(conversation)
     ConversationRepository(session).set_status(conversation, ConversationStatus.ENDED, ended_at=now)
     session.commit()  # no more messages from here on
-    background.add_task(_extract, request.app.state.session_factory, conversation.id, llm)
+    background.add_task(
+        _extract, request.app.state.session_factory, conversation.id, llm, request.app.state.clock
+    )
     return ConversationEnded(conversation_id=conversation.id, status="ended")
 
 
-def _extract(session_factory: sessionmaker[Session], conversation_id: str, llm: LLMClient | None) -> None:
-    """Runs after the 202 is sent, with its own database session."""
+def _extract(
+    session_factory: sessionmaker[Session],
+    conversation_id: str,
+    llm: LLMClient | None,
+    clock: Callable[[], datetime],
+) -> None:
+    """Runs after the 202 is sent, with its own database session.
+
+    Passes the real time, read when the run starts, so memories get the time
+    they were actually written (the chat's own date still governs expiry).
+    """
     if llm is None:
         logger.warning("No LLM configured; %s left ended for a later retry", conversation_id)
         return
     with session_factory() as session:
         try:
-            report = process_conversation(session, conversation_id, llm)
+            report = process_conversation(session, conversation_id, llm, now=clock())
         except Exception:
             logger.exception("Extraction crashed for %s", conversation_id)
             return

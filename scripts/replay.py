@@ -158,7 +158,8 @@ def print_log(log: ConversationLog) -> None:
     for result in log.forgets:
         f = result.forget
         what = ", ".join(f"#{i} {c!r}" for i, c in f.deleted) or "nothing stored, said OK"
-        extra = " (LLM chose)" if f.used_llm else ""
+        extra = " (LLM chose)" if f.used_llm and not f.llm_chose_none else ""
+        extra += " (LLM chose none: deleted every candidate)" if f.llm_chose_none else ""
         extra += f" (LLM failed: {f.llm_error[:80]})" if f.llm_error else ""
         print(f"   forget [{f.request.kind}] -> deleted {what}{extra}; hid {len(f.redacted_message_ids)} message(s)")
     for result in log.recalls:

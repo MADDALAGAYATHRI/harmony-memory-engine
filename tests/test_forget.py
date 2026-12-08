@@ -84,8 +84,34 @@ def test_llm_cannot_delete_anything_outside_the_candidates(session):
 
     result = Player(session, "c25", llm=llm).step()
 
-    assert result.forget.deleted == []
-    assert len(contents(session, "u1")) == 3
+    # Ids outside the candidates are ignored, which leaves none chosen, so
+    # every candidate goes. The speech is never touched.
+    assert result.forget.llm_chose_none
+    assert contents(session, "u1") == [C07_SPEECH["content"]]
+
+
+def test_c25_when_the_llm_picks_none_every_candidate_is_deleted(session):
+    # As in a real eval run: the job search was stored as "Works as ...",
+    # sharing no word with "job search", and "Lives in Pune." was tagged work
+    # too. Two work-topic candidates; the model said neither.
+    play(session, "c07", [C07_SPEECH])
+    # (Quoting the portfolio line: with the "I'm looking for a new job" quote
+    # this wording is now held back at extraction.)
+    play(session, "c13", [add("Works as a senior product designer with 6 years of experience across fintech "
+                              "and health.", "6 years across fintech and health",
+                              "work", topics=["work"])])
+    play(session, "c19", [add("Lives in Pune.", "I moved to Pune", "location", slot="location",
+                              topics=["home", "work"])])
+    llm = FakeLLM([{"memory_ids": []}])
+
+    result = Player(session, "c25", llm=llm).step()  # "forget what I told you about my job search, ..."
+
+    assert result.reply == FORGOT_REPLY
+    assert result.forget.used_llm and result.forget.llm_chose_none
+    assert {content for _, content in result.forget.deleted} == {
+        "Works as a senior product designer with 6 years of experience across fintech and health.",
+        "Lives in Pune."}  # over-deletes the city: the price of never keeping what was asked to go
+    assert contents(session, "u1") == [C07_SPEECH["content"]]
 
 
 def test_without_an_llm_an_unclear_forget_deletes_every_candidate(session):

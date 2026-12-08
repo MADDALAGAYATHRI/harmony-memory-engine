@@ -233,6 +233,63 @@ def test_the_server_makes_the_conversation_id_and_a_caller_cannot_choose_one(cli
     assert all(re.fullmatch(r"[0-9a-f]{32}", cid) for cid in ids)  # random, not guessable
 
 
+# --- timestamps are real times on the live server ------------------------------------------------
+
+
+class TickingClock:
+    """Every reading is a minute later than the last, like a real clock between requests."""
+
+    def __init__(self, start):
+        self.now = start
+
+    def __call__(self):
+        self.now += timedelta(minutes=1)
+        return self.now
+
+
+def conversation_status(client, user_id, cid):
+    status = client.get(f"/conversations/{cid}", params={"user_id": user_id}).json()
+    return {k: datetime.fromisoformat(v) if k.endswith("_at") and v else v for k, v in status.items()}
+
+
+def times(memory):
+    return {k: datetime.fromisoformat(memory[k]) for k in ("created_at", "updated_at")}
+
+
+def test_end_time_and_memory_times_are_when_things_happened_not_when_the_chat_started(tmp_path, llm):
+    clock = TickingClock(NOW)
+    app = create_app(Settings(_env_file=None, database_url=f"sqlite:///{tmp_path / 'api.db'}"),
+                     llm=llm, clock=clock)
+    with TestClient(app) as c:
+        # Chat 1: says where they live; extraction adds the memory.
+        first = start(c, "u1")
+        say(c, "u1", first, "I live in Pune")
+        llm.responses = [{"operations": [add("Lives in Pune.", "I live in Pune", "location", slot="location")]}]
+        assert end(c, "u1", first).status_code == 202  # TestClient runs the extraction right away
+
+        chat1 = conversation_status(c, "u1", first)
+        assert chat1["status"] == "processed"
+        assert chat1["ended_at"] > chat1["started_at"]  # /end's own time, not overwritten by extraction
+        [pune] = memories(c, "u1")
+        added = times(pune)
+        assert added["created_at"] == added["updated_at"] > chat1["ended_at"]  # written after the end
+
+        # Chat 2: they moved; the memory is updated.
+        second = start(c, "u1")
+        say(c, "u1", second, "I moved to Bangalore")
+        llm.responses = [{"operations": [add("Lives in Bangalore.", "I moved to Bangalore", "location",
+                                             slot="location")]}]
+        end(c, "u1", second)
+
+        chat2 = conversation_status(c, "u1", second)
+        assert chat2["ended_at"] > chat2["started_at"]
+        [bangalore] = memories(c, "u1")
+        assert bangalore["id"] == pune["id"] and bangalore["content"] == "Lives in Bangalore."
+        updated = times(bangalore)
+        assert updated["created_at"] == added["created_at"]  # first learned in chat 1
+        assert updated["updated_at"] > chat2["ended_at"] > chat2["started_at"]  # not the chat's start
+
+
 # --- restarts ----------------------------------------------------------------------------------
 
 

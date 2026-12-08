@@ -19,6 +19,10 @@ def test_eval_runs_on_the_whole_dataset_with_a_model_that_stores_nothing(tmp_pat
     # Nothing stored: every "never saved" check passes, every "remembered" one fails.
     assert all(checks[s["id"]].passed for s in expected["never_saved"])
     assert not any(checks[s["id"]].passed for s in expected["must_have_at_end"])
+    # Nothing stored means the c25 forget deletes nothing: the check fails on
+    # that alone, whatever words a memory might have been stored in.
+    assert not checks["c25-job-gone-at-once"].passed
+    assert "deleted 0, expected at least 1" in checks["c25-job-gone-at-once"].detail
     # These don't depend on the model at all.
     assert checks["c16-skipped"].passed
     assert checks["c29-ok-anyway"].passed

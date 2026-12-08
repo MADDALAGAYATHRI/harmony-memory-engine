@@ -121,10 +121,12 @@ class DuringReplay:
             problems.append(f"intent={result.intent}")
         if "reply" in spec and result.reply != spec["reply"]:
             problems.append(f"reply={result.reply!r}")
-        if "deleted_count" in spec:
-            deleted = len(result.forget.deleted) if result.forget else 0
-            if deleted != spec["deleted_count"]:
-                problems.append(f"deleted {deleted}")
+        deleted = len(result.forget.deleted) if result.forget else 0
+        if "deleted_count" in spec and deleted != spec["deleted_count"]:
+            problems.append(f"deleted {deleted}")
+        # Whatever words the memory was stored in, something must actually go.
+        if "min_deleted" in spec and deleted < spec["min_deleted"]:
+            problems.append(f"deleted {deleted}, expected at least {spec['min_deleted']}")
         for want in spec.get("must_have", []):
             if not any(matches(m, want) for m in memories):
                 problems.append(f"missing /{want['pattern']}/")

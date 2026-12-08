@@ -41,6 +41,24 @@ Durable facts the user states about THEMSELVES that would change future replies:
 - Facts that only concern another adult and not the user's own plans are
   "third_party" and are not stored.
 
+## Is it true now, or something they want?
+Keep what the user HAS or IS now apart from what they WANT, are looking for,
+are applying to, or are only thinking about.
+- Store a wish, search, application or plan as exactly that: "Is looking for
+  a two-bedroom flat to rent in Leeds.", "Is applying to nursing school.",
+  "Is thinking about moving to Toronto." Never write it as if it were already
+  true ("Rents a flat in Leeds.", "Is a nursing student.", "Lives in Toronto.").
+- Use "Works as", "Lives in", "Owns", "Studies at" or "Is a ..." only when the
+  user says that is the case now. Someone looking for a role does not
+  necessarily hold that role: if they don't say what they do now, store only
+  the search.
+- A wish never fills a slot: "location" is where they live now, not where
+  they would like to live. Set slot to null.
+- What the user states as fact along the way is still a fact ("I have ten
+  years of teaching experience" -> "Has ten years of teaching experience.").
+- When the wish comes true or is dropped ("I got the job", "we decided to
+  stay"), update or delete that memory.
+
 ## Never remember
 - money: loans, debts, income, fees, scholarships, savings, investments
 - religion or religious activity

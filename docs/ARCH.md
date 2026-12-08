@@ -47,7 +47,7 @@ Services by file:
 | `forget.py` | Detects forget requests, finds what to delete, hides messages from extraction. |
 | `extraction.py` | The post-conversation pipeline. |
 | `prompts.py` | The extraction prompt: policy, existing memories, transcript. |
-| `privacy.py`, `attribution.py` | The plain-Python checks the model's output must pass. |
+| `privacy.py`, `attribution.py` | The plain-Python checks the model's output must pass, including "wanting is not having". |
 | `phrasing.py` | Tells whether a phrase is a request ("please remember this", "forget my job search") or just mentioned ("I never remember…", "I forget…"). |
 | `topics.py` | Keywords with crude stemming, and a fixed list of topics. Shared by retrieval and forget. |
 | `llm.py` | Gemini client (REST over httpx, no SDK), with fallbacks and JSON retries, and `FakeLLM` for tests. |
@@ -118,6 +118,7 @@ sequenceDiagram
 4. **Read the messages again.** A forget sent from another chat while the model was working hides messages, and evidence quoting them no longer counts.
 5. **Check every operation separately.** One bad operation doesn't sink the others.
    - *Attribution:* the subject must be the user. The evidence must be the user's own words from a visible message. Sentences stitched together are accepted only if each is verbatim and at least 3 words. Account sharing blocks everything.
+   - *Wanting is not having:* when the quote only says the user wants, seeks or is considering something, a memory worded as a present fact ("Works as", "Lives in", "Owns") is held back. A memory worded as a wish can't take the `location` slot.
    - *Privacy:* the sensitivity is the strictest of the model's label, the category and a keyword check. Money, religion and children are never stored. Health needs a consent quote that is an actual request, judged where the user wrote it.
    - *Updates:* an `update` needs a known id. An `update` without an id is treated as an add. An `add` for a filled slot becomes an update. Exact duplicates are dropped.
    - *Expiry:* `expires_on` becomes the end of that day in the user's timezone. A date already in the past is dropped.
@@ -152,7 +153,7 @@ A conversation that falls back to `ended` keeps its transcript. Nothing retries 
 - **Health memories** score only when the message is about food, fitness or health.
 - At most 8 memories are returned.
 
-This takes about 3 ms at p95 in the replay, against a 300 ms budget.
+This takes under 3 ms at p95 in the replay, against a 300 ms budget.
 
 ## Forgetting
 
@@ -160,7 +161,7 @@ This takes about 3 ms at p95 in the replay, against a 300 ms budget.
 
 | Kind | Memories deleted | Messages hidden from extraction |
 |---|---|---|
-| specific ("forget my job search") | Keyword match, else topic match. If several match, the forget LLM picks the closest (5 s timeout; on failure, all candidates) | The forget message, plus matching unextracted messages in all of the user's chats |
+| specific ("forget my job search") | Keyword match, else topic match. If several match, the forget LLM picks the closest (5 s timeout; if it fails or picks none, all candidates) | The forget message, plus matching unextracted messages in all of the user's chats |
 | bare ("forget that") | None | The forget message and the user's message just before it |
 | everything | All of the user's memories | All of the user's unextracted messages |
 
@@ -168,12 +169,14 @@ Deletes are hard deletes, committed before the reply is sent. There is no cache,
 
 ## Time
 
-Nothing reads the clock except the API's `get_now` dependency, which tests replace.
+Nothing reads the clock except the app's clock (`app.state.clock`), which tests replace. The API reads it for each request, and the background extraction reads it when it starts.
 - Services take `now` as a parameter.
-- Extraction uses the conversation's local start time.
-- Replay passes each conversation's `started_at`.
+- Extraction keeps two times apart:
+  - **The conversation's own date**, its start in the user's timezone. Dates said in the chat ("on 12 Dec") and expiry are read against it.
+  - **`now`, when the run writes its changes.** It becomes the memories' `created_at` and `updated_at`. On the live server it is the real time; replay passes each conversation's `started_at`.
+- `ended_at` is the time `/end` was called. Extraction keeps it, and only fills it in when there is none (replay).
 
-The same input therefore gives the same expiry dates on any day.
+The same input therefore gives the same memories and expiry dates on any day, while the live server records when things actually happened.
 
 ## LLM client
 
