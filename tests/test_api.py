@@ -318,6 +318,42 @@ def test_a_chat_stuck_in_processing_is_released_when_the_server_starts(tmp_path,
         assert status["status"] == "ended"  # claim released; transcript kept for a later run
 
 
+def test_a_failed_extraction_can_be_retried_by_its_user_only(client, llm):
+    cid = start(client, "u1")
+    say(client, "u1", cid, "I'm vegetarian")
+    llm.responses = ["broken", "still broken"]  # unusable twice: the run fails, the transcript is kept
+    assert end(client, "u1", cid).status_code == 202
+    status = lambda: client.get(f"/conversations/{cid}", params={"user_id": "u1"}).json()["status"]
+    assert status() == "ended" and memories(client, "u1") == []
+
+    retry = lambda user: client.post(f"/conversations/{cid}/retry", params={"user_id": user})
+    assert retry("u2").status_code == 404  # not their conversation
+    assert status() == "ended"
+
+    llm.responses = [{"operations": [add("Is vegetarian.", "I'm vegetarian", "diet", slot="diet")]}]
+    response = retry("u1")
+    assert response.status_code == 202
+    assert response.json()["conversation_id"] == cid
+    assert status() == "processed"
+    assert [m["content"] for m in memories(client, "u1")] == ["Is vegetarian."]
+
+    # Done once: a processed chat can't be retried, so nothing is stored twice.
+    assert retry("u1").status_code == 409
+    assert len(memories(client, "u1")) == 1
+
+
+def test_only_an_ended_unprocessed_chat_can_be_retried(client, llm):
+    still_open = start(client, "u1")
+    assert client.post(f"/conversations/{still_open}/retry", params={"user_id": "u1"}).status_code == 409
+    assert client.post("/conversations/nope/retry", params={"user_id": "u1"}).status_code == 404
+
+    opted_out = start(client, "u1")
+    say(client, "u1", opted_out, "please don't save anything from this chat")
+    end(client, "u1", opted_out)
+    assert client.get(f"/conversations/{opted_out}", params={"user_id": "u1"}).json()["status"] == "skipped"
+    assert client.post(f"/conversations/{opted_out}/retry", params={"user_id": "u1"}).status_code == 409
+
+
 # --- wrong ids and bad input ---------------------------------------------------------------------
 
 

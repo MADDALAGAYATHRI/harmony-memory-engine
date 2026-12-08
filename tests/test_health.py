@@ -62,3 +62,11 @@ def test_a_relative_database_path_is_taken_from_the_project_folder(tmp_path, mon
 ])
 def test_other_database_urls_are_left_alone(url):
     assert Settings(_env_file=None, database_url=url).database_url == url
+
+
+def test_sqlite_runs_in_wal_mode_with_foreign_keys_on(tmp_path):
+    engine = make_engine(f"sqlite:///{tmp_path / 'wal.db'}")
+    with engine.connect() as connection:
+        assert connection.execute(text("PRAGMA journal_mode")).scalar() == "wal"
+        assert connection.execute(text("PRAGMA foreign_keys")).scalar() == 1
+    engine.dispose()

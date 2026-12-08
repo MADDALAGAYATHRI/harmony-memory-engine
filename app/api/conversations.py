@@ -101,6 +101,32 @@ def end_conversation(
     return ConversationEnded(conversation_id=conversation.id, status="ended")
 
 
+@router.post(
+    "/{conversation_id}/retry", status_code=status.HTTP_202_ACCEPTED, response_model=ConversationEnded
+)
+def retry_extraction(
+    request: Request,
+    background: BackgroundTasks,
+    conversation: Conversation = Depends(get_conversation),
+    llm: LLMClient | None = Depends(get_llm),
+) -> ConversationEnded:
+    """Run extraction again for a chat whose first run failed.
+
+    Only for a chat that is ended and not yet processed: its transcript is
+    still there. If a run is already going, the claim in extraction makes
+    this one step aside, so nothing is stored twice.
+    """
+    if conversation.status != ConversationStatus.ENDED:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"Only an ended, unprocessed conversation can be retried (this one is {conversation.status})",
+        )
+    background.add_task(
+        _extract, request.app.state.session_factory, conversation.id, llm, request.app.state.clock
+    )
+    return ConversationEnded(conversation_id=conversation.id, status="ended")
+
+
 def _extract(
     session_factory: sessionmaker[Session],
     conversation_id: str,

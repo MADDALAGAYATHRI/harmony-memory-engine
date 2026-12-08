@@ -62,7 +62,7 @@ Three tables. There is no users table: `user_id` is a string supplied by the cal
 | `messages` | `id`, `conversation_id`, `role`, `content`, `redacted` | Deleted once the conversation is extracted. `redacted` hides a message from extraction. |
 | `memories` | `id`, `user_id`, `category`, `slot`, `content`, `topics`, `sensitive`, `consent_quote`, `source_conversation_id`, `expires_at` | `UNIQUE(user_id, slot)`: one city, one unit system and so on per user. Hard deletes only. |
 
-All timestamps go through a `UTCDateTime` column type that rejects naive datetimes.
+All timestamps go through a `UTCDateTime` column type that rejects naive datetimes. SQLite runs in WAL mode with foreign keys on, set on every connection.
 
 ## Request flows
 
@@ -87,6 +87,8 @@ flowchart TD
 Retrieval runs after any forget in the same request, so a memory deleted by that message is never used for the reply. Assistant messages are just stored.
 
 **End a chat** (`POST /conversations/{id}/end`): marks the conversation ended, returns 202, and runs extraction as a FastAPI background task with its own database session.
+
+**Retry** (`POST /conversations/{id}/retry`): runs extraction again for a conversation that is `ended` and not processed, which means its first run failed or was interrupted. Any other status gets 409. The claim in extraction still makes sure only one run goes ahead.
 
 **See and delete** (`GET`/`DELETE /users/{uid}/memories[/{mid}]`): every query is filtered by the user in the path. Another user's memory id gives the same 404 as a missing one.
 
@@ -142,7 +144,7 @@ stateDiagram-v2
     processing --> ended: server restarted mid-run (transcript kept)
 ```
 
-A conversation that falls back to `ended` keeps its transcript. Nothing retries it yet (see the README's known gaps). While a conversation is `open`, `ended` or `processing`, its user messages count as unextracted, so a forget in any of the user's chats can hide them.
+A conversation that falls back to `ended` keeps its transcript. `POST /conversations/{id}/retry` runs extraction on it again; nothing calls that automatically (see the README's known gaps). While a conversation is `open`, `ended` or `processing`, its user messages count as unextracted, so a forget in any of the user's chats can hide them.
 
 ## Retrieval
 
@@ -206,7 +208,7 @@ Not built; listed so the gaps are clear.
 | Area | What it would take |
 |---|---|
 | Database | Postgres instead of SQLite. The repository layer is the only code that touches SQL. |
-| Background work | A job queue with retries in place of `BackgroundTasks`. That also re-runs conversations left in `ended`, and makes the startup reset safe with several server processes. |
+| Background work | A job queue with retries in place of `BackgroundTasks`. That also re-runs conversations left in `ended` without anyone calling `/retry`, and makes the startup reset safe with several server processes. |
 | Auth | Real accounts in front of `user_id`. |
 | Retrieval | Embeddings next to the keyword score, if keyword misses turn out to matter. |
 | Schema changes | Migrations; today tables are made with `create_all`. |

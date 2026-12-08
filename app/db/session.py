@@ -16,11 +16,16 @@ def make_engine(database_url: str) -> Engine:
     engine = create_engine(database_url, connect_args=connect_args)
 
     if is_sqlite:
-        # SQLite leaves foreign keys off unless asked, per connection.
+
         @event.listens_for(engine, "connect")
-        def _enable_foreign_keys(dbapi_conn, _record) -> None:
+        def _configure_sqlite(dbapi_conn, _record) -> None:
             cursor = dbapi_conn.cursor()
+            # SQLite leaves foreign keys off unless asked, per connection.
             cursor.execute("PRAGMA foreign_keys=ON")
+            # Write-ahead log: reads (retrieval on every message) no longer wait
+            # for a write, and a write no longer waits for reads. Still one
+            # writer at a time. The setting is stored in the database file.
+            cursor.execute("PRAGMA journal_mode=WAL")
             cursor.close()
 
     return engine

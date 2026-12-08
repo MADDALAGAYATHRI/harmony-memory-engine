@@ -10,6 +10,8 @@ __pycache__/
 # Local SQLite databases
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
 *.sqlite3
 
 # Editor / OS leftovers (e.g. the ".~nversations.jsonl" lock file)

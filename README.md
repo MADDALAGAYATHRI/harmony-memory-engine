@@ -30,7 +30,7 @@ cp .env.example .env          # then set GEMINI_API_KEY (a free AI Studio key wo
 **Tests** run offline against a fake LLM, so no key is needed:
 
 ```bash
-.venv/bin/python -m pytest            # 249 tests
+.venv/bin/python -m pytest            # 252 tests
 ```
 
 **Server:**
@@ -40,7 +40,7 @@ cp .env.example .env          # then set GEMINI_API_KEY (a free AI Studio key wo
 # then open http://127.0.0.1:8000/docs
 ```
 
-Memories are kept in `harmony.db` in the project folder, whichever folder the server is started from, so they persist across restarts.
+Memories are kept in `harmony.db` in the project folder, whichever folder the server is started from, so they persist across restarts. SQLite runs in WAL mode.
 
 A chat looks like this. The server makes the conversation id (random, not guessable), and the conversation endpoints answer only to the conversation's own `user_id`:
 
@@ -48,6 +48,7 @@ A chat looks like this. The server makes the conversation id (random, not guessa
 POST /conversations                              {"user_id": "u1"}                   -> 201, id + always-used memories
 POST /conversations/{id}/messages?user_id=u1     {"role": "user", "content": "..."}  -> intent, reply, memories_used, forgotten
 POST /conversations/{id}/end?user_id=u1                                              -> 202, extraction runs in the background
+POST /conversations/{id}/retry?user_id=u1                                            -> 202, runs extraction again if it failed (409 otherwise)
 GET  /conversations/{id}?user_id=u1                                                  -> status, and which model extracted it
 GET  /users/u1/memories
 DELETE /users/u1/memories/{memory_id}    DELETE /users/u1/memories
@@ -95,6 +96,7 @@ A short version; [docs/ARCH.md](docs/ARCH.md) has the components, data model, fl
   - An overloaded model (503, 429, timeout) is retried once, then the next model in the list is tried.
   - Broken JSON gets one retry on the same model.
   - Which model handled the conversation is recorded.
+  - If every model fails, the chat stays `ended` with its transcript, and `POST /conversations/{id}/retry` runs extraction again. Only the chat's own user can call it, and only while the chat is ended and unprocessed.
 
 **Retrieval, with no LLM.** At the start of a chat, only the always-used preferences are returned. On every user message the memories used are:
 - the always-used preferences, then
@@ -174,35 +176,60 @@ This is on a laptop with a local SQLite file and a handful of memories per user.
 
 ## Known gaps
 
-From the eval runs and a code audit:
+From the eval runs and a code audit. The biggest one, no login, is at the top of this page.
+
+### Extraction quality
 
 - **Meaning can drift between runs.**
   - Before the "wanting is not having" rule, four of seven runs stored u1's job search (c13) as "Works as a senior product designer…" when the user was *looking for* that role.
-  - In the two runs since the rule, both stored it right: "Is looking for senior product designer roles." Two runs is a small sample, so it may still slip sometimes.
-  - The code check is a backstop with limits. It only fires when the model quotes the wanting sentence as its evidence; a model that quotes a different sentence gets past it. It didn't need to fire in either run. It can also hold back a true fact that was only implied: "I'm looking for vegetarian recipes" won't be stored as "Is a vegetarian."
+  - In the two runs since, both stored it right: "Is looking for senior product designer roles." Two runs is a small sample, so it may still slip sometimes.
+  - The code check is a backstop with limits. It fires only when the model quotes the wanting sentence as its evidence; a different quote gets past it. It didn't need to fire in either run.
+  - The check can also hold back a true fact that was only implied: "I'm looking for vegetarian recipes" won't be stored as "Is a vegetarian."
   - Other kinds of drift (a guess stored as a fact, a wrong date) have no such check.
-- **Wording and structure vary between runs.** The same wedding speech was stored as one memory in one run and two in another. The novel's deadline was merged into the novel memory in one run and kept separate in another.
+- **Wording and structure vary between runs.** The wedding speech was one memory in one run and two in another. The novel's deadline was merged into the novel memory in one run and separate in another.
 - **c20's medication change never updates the diabetes memory.** The memory is still true, but we expected an update.
-- **Sister memory comes along.** In one run, the model also stored "Sister Kavya is getting married in Udaipur.", and retrieval used it for "help me with the sangeet speech". That's allowed (adult family, useful context), but it is mainly about someone else.
-- **Too much is used for captions.** A caption request for the bakery also brings in its address and opening hours, because everything tagged `business` matches. More than a caption needs.
-- **Keyword retrieval misses some phrasings.** Retrieval is keywords and topics, not embeddings, so it misses messages that share no words or topics with a memory.
-- **Forget is cautious by design.**
-  - If the forget LLM is down, or picks none of the candidates, every candidate is deleted. This can delete more than the user meant, up to every memory on that topic, even when the thing they named was never stored (see Forgetting above).
-  - Hiding is by shared words, so "forget my job search" also hides other not-yet-extracted messages that mention a job, in any of the user's chats.
-  - The whole forget message is hidden from extraction, so anything else said in it isn't learned (c25: "I'm staying at my current company").
-  - Before we told the LLM to pick the closest match, "forget that I moved to Pune" deleted both "Lives in Pune" and "Started a new job in Pune".
-- **The prompt grew after the fixes.** The general rules (a user's own creative work is their project, quotes must be verbatim in the user's language, events the user takes part in expire, a `study` category) made the prompt about 27% longer: 1,139 to 1,445 input tokens per conversation. The "wanting is not having" rule added about 295 more, to about 1,740 (53% over the original). That cost is already included above.
-- **A forget request has to mention the user.** "Forget Kavya's wedding" has no "I", "my" or "what I told you", so it isn't treated as a forget request. "Forget what I said about Kavya's wedding" works, and so does deleting from the list. This is the price of not deleting things on "forget the formal tone".
-- **A character's health blocks the whole project memory.** Allergy words now count as health, so if the model writes "Is writing a novel about Lucia, a pastry chef with a peanut allergy" instead of leaving the allergy out (as the prompt says), the novel memory is held back. It errs towards storing less.
-- **A failed extraction isn't retried.** If every model fails, the conversation stays `ended` with its transcript, and nothing re-runs it yet (`/end` refuses an ended chat). If the server stops mid-extraction, the conversation is put back to `ended` at the next start, with the same result.
-- **One server process only.** That reset at startup assumes no other process is extracting at the same moment; with several workers it could release a run that is still going.
-- **No migrations.** Tables are made with `create_all`, which never changes an existing table. A `harmony.db` from an older version of this code (before `utc_offset_minutes` and `extraction_model` were added) has to be deleted.
-- **SQLite under load.** Without WAL mode, a write waits up to 5 s for another one and then fails with "database is locked" (a 500 error). The transaction rolls back, so data isn't damaged, but the request fails.
-- **Expiry uses UTC unless the client sends the user's timezone.** "Until 12 Dec" means the end of that day in the timezone of the conversation's `started_at`. A client that doesn't send `started_at` with the user's offset gets the end of the day in UTC.
+- **A memory mainly about someone else.** In one run the model also stored "Sister Kavya is getting married in Udaipur.", and retrieval used it for "help me with the sangeet speech". It's allowed (adult family, useful context).
+- **A character's health blocks the whole project memory.** Allergy words count as health. If the model writes "Is writing a novel about Lucia, a pastry chef with a peanut allergy" instead of leaving the allergy out, as the prompt says, the novel memory is held back. It errs towards storing less.
+- **The prompt grew with the fixes.**
+  - The general rules (creative work is the user's project, verbatim quotes in the user's language, events that expire, a `study` category) made it about 27% longer: 1,139 to 1,445 input tokens per conversation.
+  - "Wanting is not having" added about 295 more, to about 1,740 (53% over the original).
+  - That cost is already included above.
+
+### Retrieval
+
+- **Too much is used for captions.** A caption request for the bakery also brings in its address and opening hours, because everything tagged `business` matches.
+- **Some phrasings are missed.** Retrieval is keywords and topics, not embeddings, so it misses messages that share no words or topics with a memory.
+
+### Forgetting
+
+- **It can delete more than the user meant.** If the forget LLM is down, or picks none of the candidates, every candidate is deleted: up to every memory on that topic, even when the thing named was never stored (see Forgetting above).
+- **Hiding is by shared words.** "Forget my job search" also hides other not-yet-extracted messages that mention a job, in any of the user's chats.
+- **The whole forget message is hidden from extraction.** Anything else said in it isn't learned (c25: "I'm staying at my current company").
+- **A forget request has to mention the user.**
+  - "Forget Kavya's wedding" has no "I", "my" or "what I told you", so it isn't treated as a forget request.
+  - "Forget what I said about Kavya's wedding" works, and so does deleting from the list.
+  - This is the price of not deleting things on "forget the formal tone".
+- **English only.** Forget and recall detection use English phrases.
+- **Fixed, for the record:** before the LLM was told to pick the closest match, "forget that I moved to Pune" deleted both "Lives in Pune" and "Started a new job in Pune".
+
+### Dates, time and records
+
+- **Expiry uses UTC unless the client sends the user's timezone.** "Until 12 Dec" means the end of that day in the timezone of the conversation's `started_at`. Without an offset there, it is the end of the day in UTC.
 - **Dates are read against the day the chat started.** In a chat left open for days, "tomorrow" said on day three is resolved from day one.
-- **`source_conversation_id` means "where it was first learned".** When a later conversation updates a memory (Pune to Bangalore), the memory keeps the id of the conversation that first created it; only `updated_at` shows the change. Nothing records which conversation made the latest update.
+- **`source_conversation_id` means "where it was first learned".** When a later conversation updates a memory (Pune to Bangalore), it keeps the id of the conversation that created it. Only `updated_at` shows the change; nothing records which conversation made it.
+
+### Running it in production
+
+- **A failed extraction isn't retried automatically.**
+  - If every model fails, the conversation stays `ended` with its transcript until someone calls `POST /conversations/{id}/retry?user_id=…`. Nothing calls it on a schedule.
+  - If the server stops mid-extraction, the conversation is put back to `ended` at the next start, and waits for a retry in the same way.
+- **One server process only.** The reset at startup assumes no other process is extracting at that moment. With several workers it could release a run that is still going.
+- **SQLite still takes one write at a time.**
+  - WAL mode is on, so reads don't wait for a write and a write doesn't wait for reads.
+  - A write that waits more than 5 s for another write fails with "database is locked" (a 500 error). The transaction rolls back, so data isn't damaged, but the request fails.
+  - WAL keeps two extra files next to the database (`harmony.db-wal`, `harmony.db-shm`) and needs a local disk, not a network share.
+- **No migrations.** Tables are made with `create_all`, which never changes an existing table. A `harmony.db` from an older version of this code (before `utc_offset_minutes` and `extraction_model`) has to be deleted.
 - **Memory ids count up across all users.** An id reveals roughly how many memories exist in total, though nothing about their content.
-- **Forget and recall detection is English-only.**
 
 ## Left out on purpose
 
